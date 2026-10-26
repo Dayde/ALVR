@@ -153,10 +153,7 @@ fn connection_pipeline(
         }
     };
 
-    let mut connection_state_lock = ctx.state.write();
     let disconnect_notif = Arc::new(Condvar::new());
-
-    *connection_state_lock = ConnectionState::Connecting;
 
     // TODO: Don't fetch cpal sample rate, get directly from AAudio
     let microphone_sample_rate =
@@ -230,6 +227,15 @@ fn connection_pipeline(
     info!("Stream starting");
     set_hud_message(&event_queue, STREAM_STARTING_MESSAGE);
     info!("Connected to server");
+
+    // pause() waits for this lock, so take it only once the network waits of the handshake are over
+    let mut connection_state_lock = ctx.state.write();
+    if *lifecycle_state.read() != LifecycleState::Resumed {
+        info!("Connection abandoned because the client was paused or is shutting down");
+        return Ok(());
+    }
+
+    *connection_state_lock = ConnectionState::Connecting;
 
     let preferred_transports = settings.connection.preferred_stream_transports;
 
