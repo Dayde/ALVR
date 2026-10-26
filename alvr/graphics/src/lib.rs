@@ -1,7 +1,11 @@
+#[cfg(target_os = "linux")]
+mod dmabuf;
 mod lobby;
 mod staging;
 mod stream;
 
+#[cfg(target_os = "linux")]
+pub use dmabuf::*;
 pub use lobby::*;
 pub use stream::*;
 
@@ -222,6 +226,9 @@ pub struct GraphicsContext {
     destroy_image: DestroyImageFn,
     get_native_client_buffer: Option<GetNativeClientBufferFn>,
     image_target_texture_2d: ImageTargetTexture2DFn,
+
+    #[cfg(target_os = "linux")]
+    dmabuf_import_support: dmabuf::DmabufImportSupport,
 }
 
 impl GraphicsContext {
@@ -330,6 +337,19 @@ impl GraphicsContext {
             )
         };
 
+        #[cfg(target_os = "linux")]
+        let dmabuf_import_support = unsafe {
+            let raw_adapter = adapter.as_hal::<api::Gles>().unwrap();
+            let egl_extensions = raw_adapter
+                .adapter_context()
+                .egl_instance()
+                .unwrap()
+                .query_string(Some(egl_display), egl::EXTENSIONS)
+                .unwrap();
+
+            dmabuf::DmabufImportSupport::new(&egl_extensions.to_string_lossy(), &gl_context)
+        };
+
         Self {
             _instance: instance,
             adapter,
@@ -344,6 +364,8 @@ impl GraphicsContext {
             destroy_image,
             get_native_client_buffer,
             image_target_texture_2d,
+            #[cfg(target_os = "linux")]
+            dmabuf_import_support,
         }
     }
 
