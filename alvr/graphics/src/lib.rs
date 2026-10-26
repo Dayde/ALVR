@@ -37,6 +37,10 @@ type DestroyImageFn = unsafe extern "C" fn(egl::EGLDisplay, egl::EGLImage) -> eg
 type GetNativeClientBufferFn = unsafe extern "C" fn(*const c_void) -> egl::EGLClientBuffer;
 type ImageTargetTexture2DFn = unsafe extern "C" fn(egl::Enum, egl::EGLImage);
 
+#[cfg(target_os = "linux")]
+pub type EglGetProcAddressFn =
+    unsafe extern "system" fn(*const std::ffi::c_char) -> Option<unsafe extern "system" fn()>;
+
 pub struct HandData {
     pub grip_motion: Option<DeviceMotion>,
     pub detached_grip_motion: Option<DeviceMotion>,
@@ -229,6 +233,9 @@ pub struct GraphicsContext {
 
     #[cfg(target_os = "linux")]
     dmabuf_import_support: dmabuf::DmabufImportSupport,
+
+    #[cfg(target_os = "linux")]
+    pub egl_get_proc_address: Option<EglGetProcAddressFn>,
 }
 
 impl GraphicsContext {
@@ -350,6 +357,18 @@ impl GraphicsContext {
             dmabuf::DmabufImportSupport::new(&egl_extensions.to_string_lossy(), &gl_context)
         };
 
+        #[cfg(target_os = "linux")]
+        let egl_get_proc_address = unsafe {
+            let raw_adapter = adapter.as_hal::<api::Gles>().unwrap();
+            let egl_instance = raw_adapter.adapter_context().egl_instance().unwrap();
+
+            egl_instance
+                .get_proc_address("eglGetProcAddress")
+                .map(|function| {
+                    mem::transmute::<extern "system" fn(), EglGetProcAddressFn>(function)
+                })
+        };
+
         Self {
             _instance: instance,
             adapter,
@@ -366,6 +385,8 @@ impl GraphicsContext {
             image_target_texture_2d,
             #[cfg(target_os = "linux")]
             dmabuf_import_support,
+            #[cfg(target_os = "linux")]
+            egl_get_proc_address,
         }
     }
 
