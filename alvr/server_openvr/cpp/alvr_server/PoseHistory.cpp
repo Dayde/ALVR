@@ -80,6 +80,11 @@ PoseHistory::GetPoseAt(uint64_t timestampNs) const {
     return {};
 }
 
+void PoseHistory::Clear() {
+    std::unique_lock<std::mutex> lock(m_mutex);
+    m_poseBuffer.clear();
+}
+
 void PoseHistory::SetTransform(const vr::HmdMatrix34_t& transform) {
     std::unique_lock<std::mutex> lock(m_mutex);
     m_transform = transform;
