@@ -148,6 +148,13 @@ void OvrDirectModeComponent::GetNextSwapTextureSetIndex(
 ) {
     Debug("OvrDirectModeComponent::GetNextSwapTextureSetIndex");
 
+    auto left = m_handleMap.find((HANDLE)sharedTextureHandles[0]);
+    auto right = m_handleMap.find((HANDLE)sharedTextureHandles[1]);
+    if (left != m_handleMap.end() && right != m_handleMap.end()
+        && left->second.first == right->second.first) {
+        m_diag.bothEyesOneSet++;
+    }
+
     for (int eye = 0; eye < 2; eye++) {
         auto it = m_handleMap.find((HANDLE)sharedTextureHandles[eye]);
         if (it == m_handleMap.end()) {
@@ -156,6 +163,10 @@ void OvrDirectModeComponent::GetNextSwapTextureSetIndex(
         auto& idx = m_swapchainIndices[it->second.first];
         idx = (idx + 1) % 3;
         if (pIndices) {
+            // v20.14.1 returned the index the compositor passed in, plus one
+            if (idx != ((*pIndices)[eye] + 1) % 3) {
+                m_diag.swapIndexMismatches++;
+            }
             (*pIndices)[eye] = idx;
         }
     }
@@ -213,6 +224,13 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
     Debug("OvrDirectModeComponent::Present");
 
     m_presentMutex.lock();
+    uint64_t presentStartUs = GetTimestampUs();
+    m_diag.presents++;
+    if (m_targetTimestampNs == 0) {
+        m_diag.noPoseMatch++;
+    } else if (m_prevTargetTimestampNs == m_targetTimestampNs) {
+        m_diag.duplicateTimestamps++;
+    }
 
     ReportPresent(m_targetTimestampNs, 0);
 
@@ -247,6 +265,8 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
                 Debug(
                     "[VDispDvr] ACQUIRESYNC FAILED!!! hr=%d %p %ls", hr, hr, GetErrorStr(hr).c_str()
                 );
+                m_diag.acquireTimeouts++;
+                ReportDiagnostics();
                 pKeyedMutex->Release();
                 m_presentMutex.unlock();
                 return;
@@ -269,7 +289,44 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         m_pEncoder->NewFrameReady();
     }
 
+    uint64_t presentUs = GetTimestampUs() - presentStartUs;
+    if (presentUs > m_diag.maxPresentUs) {
+        m_diag.maxPresentUs = presentUs;
+    }
+    if (layerCount > m_diag.maxLayers) {
+        m_diag.maxLayers = layerCount;
+    }
+    ReportDiagnostics();
+
     m_presentMutex.unlock();
+}
+
+void OvrDirectModeComponent::ReportDiagnostics() {
+    uint64_t nowUs = GetTimestampUs();
+    if (m_diag.periodStartUs == 0) {
+        m_diag.periodStartUs = nowUs;
+        return;
+    }
+    if (nowUs - m_diag.periodStartUs < 5'000'000) {
+        return;
+    }
+    Info(
+        "[b3w1 diag] %.1f s: %u presents, %u sync texture timeouts (frame not sent), %u "
+        "duplicate timestamps, %u without matched pose, %u layers not found, max %u layers, %u "
+        "swap index mismatches, %u frames with both eyes in one set, max Present %.1f ms",
+        (nowUs - m_diag.periodStartUs) / 1e6,
+        m_diag.presents,
+        m_diag.acquireTimeouts,
+        m_diag.duplicateTimestamps,
+        m_diag.noPoseMatch,
+        m_diag.layersNotFound,
+        m_diag.maxLayers,
+        m_diag.swapIndexMismatches,
+        m_diag.bothEyesOneSet,
+        m_diag.maxPresentUs / 1000.0
+    );
+    m_diag = Diagnostics();
+    m_diag.periodStartUs = nowUs;
 }
 
 void OvrDirectModeComponent::PostPresent(const vr::IVRDriverDirectModeComponent::Throttling_t*) {
@@ -293,6 +350,7 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
         auto it = m_handleMap.find(leftEyeTexture);
         if (it == m_handleMap.end()) {
             // Ignore this layer.
+            m_diag.layersNotFound++;
             Debug(
                 "Submitted texture is not found on HandleMap. eye=right layer=%d/%d Texture "
                 "Handle=%p",
@@ -310,6 +368,7 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
             it = m_handleMap.find(rightEyeTexture);
             if (it == m_handleMap.end()) {
                 // Ignore this layer
+                m_diag.layersNotFound++;
                 Debug(
                     "Submitted texture is not found on HandleMap. eye=left layer=%d/%d Texture "
                     "Handle=%p",

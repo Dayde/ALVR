@@ -111,7 +111,8 @@ pub fn init_logging() {
         env_logger::builder()
             .format(|f, record| {
                 if send_log(record) {
-                    writeln!(f, "{}", record.args())
+                    // UTC timestamps, to line the client log up with the streamer's
+                    writeln!(f, "{} {}", f.timestamp_millis(), record.args())
                 } else {
                     Ok(())
                 }

@@ -100,6 +100,82 @@ pub struct StreamContext {
     decoder: Option<(VideoDecoderConfig, VideoDecoderSource)>,
     use_custom_reprojection: bool,
     display_times_ahead_count: u64,
+    diagnostics: FrameDiagnostics,
+}
+
+// b3w1 diagnostics: when new video frames arrive, printed to stderr (the client log) every 5 s.
+// eprintln because info! is filtered out by the streamer's log settings once connected.
+struct FrameDiagnostics {
+    period_start: Instant,
+    new_frames: u32,
+    repeated_frames: u32,
+    last_new_frame: Option<Instant>,
+    max_gap: Duration,
+}
+
+impl FrameDiagnostics {
+    fn new() -> Self {
+        Self {
+            period_start: Instant::now(),
+            new_frames: 0,
+            repeated_frames: 0,
+            last_new_frame: None,
+            max_gap: Duration::ZERO,
+        }
+    }
+
+    fn frame(&mut self, is_new: bool) {
+        let now = Instant::now();
+        if is_new {
+            self.new_frames += 1;
+            if let Some(last) = self.last_new_frame {
+                let gap = now - last;
+                self.max_gap = self.max_gap.max(gap);
+                if gap > Duration::from_millis(100) {
+                    eprintln!(
+                        "{} [b3w1 diag] no new video frame for {:.0} ms",
+                        utc_now(),
+                        gap.as_secs_f64() * 1000.0
+                    );
+                }
+            }
+            self.last_new_frame = Some(now);
+        } else {
+            self.repeated_frames += 1;
+        }
+
+        let elapsed = now - self.period_start;
+        if elapsed >= Duration::from_secs(5) {
+            eprintln!(
+                "{} [b3w1 diag] {:.1} s: {} new frames, {} repeated frames, longest gap {:.1} ms",
+                utc_now(),
+                elapsed.as_secs_f64(),
+                self.new_frames,
+                self.repeated_frames,
+                self.max_gap.as_secs_f64() * 1000.0
+            );
+            self.period_start = now;
+            self.new_frames = 0;
+            self.repeated_frames = 0;
+            self.max_gap = Duration::ZERO;
+        }
+    }
+}
+
+// HH:MM:SS.mmm in UTC, like the timestamps of the other client log lines
+fn utc_now() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let s = ms / 1000;
+    format!(
+        "{:02}:{:02}:{:02}.{:03}Z",
+        (s / 3600) % 24,
+        (s / 60) % 60,
+        s % 60,
+        ms % 1000
+    )
 }
 
 impl StreamContext {
@@ -247,6 +323,7 @@ impl StreamContext {
             renderer,
             decoder: None,
             display_times_ahead_count: 0,
+            diagnostics: FrameDiagnostics::new(),
         };
 
         this.update_reference_space();
@@ -381,6 +458,7 @@ impl StreamContext {
                 )
             };
         let view_params = frame_metadata.view_params;
+        self.diagnostics.frame(!buffer_ptr.is_null());
 
         let left_swapchain_idx = self.swapchains[0].acquire_image().unwrap();
         let right_swapchain_idx = self.swapchains[1].acquire_image().unwrap();

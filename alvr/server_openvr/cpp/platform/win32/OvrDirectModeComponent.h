@@ -73,4 +73,19 @@ private:
     uint64_t m_prevTargetTimestampNs;
 
     std::mutex m_presentMutex;
+
+    // b3w1 diagnostics: counts what can make a streamed frame wrong, reported every 5 s
+    struct Diagnostics {
+        uint64_t periodStartUs = 0;
+        uint32_t presents = 0;
+        uint32_t acquireTimeouts = 0;
+        uint32_t duplicateTimestamps = 0;
+        uint32_t noPoseMatch = 0;
+        uint32_t layersNotFound = 0;
+        uint32_t maxLayers = 0;
+        uint32_t swapIndexMismatches = 0;
+        uint32_t bothEyesOneSet = 0;
+        uint64_t maxPresentUs = 0;
+    } m_diag;
+    void ReportDiagnostics();
 };
