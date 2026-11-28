@@ -129,12 +129,22 @@ void CEncoder::Run() {
             break;
 
         if (m_FrameRender->GetTexture()) {
+            uint64_t transmitStartUs = GetTimestampUs();
             m_videoEncoder->Transmit(
                 m_FrameRender->GetTexture().Get(),
                 m_presentationTime,
                 m_targetTimestampNs,
                 m_scheduler.CheckIDRInsertion()
             );
+            // b3w1 diagnostics: an encode that takes two frames at 90 Hz holds up the next Present
+            uint64_t transmitUs = GetTimestampUs() - transmitStartUs;
+            if (transmitUs > 20'000) {
+                Info(
+                    "[b3w1 diag] slow encode %.1f ms, target %llu",
+                    transmitUs / 1000.0,
+                    (unsigned long long)m_targetTimestampNs
+                );
+            }
         }
 
         m_encodeFinished.Set();

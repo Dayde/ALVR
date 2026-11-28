@@ -131,7 +131,7 @@ impl FrameDiagnostics {
             if let Some(last) = self.last_new_frame {
                 let gap = now - last;
                 self.max_gap = self.max_gap.max(gap);
-                if gap > Duration::from_millis(100) {
+                if gap > Duration::from_millis(40) {
                     eprintln!(
                         "{} [b3w1 diag] no new video frame for {:.0} ms",
                         utc_now(),

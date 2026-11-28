@@ -88,4 +88,10 @@ private:
         uint64_t maxPresentUs = 0;
     } m_diag;
     void ReportDiagnostics();
+
+    // b3w1 diagnostics: steps of the current Present, logged when it is slow
+    uint64_t m_lastPresentStartUs = 0;
+    uint64_t m_stepWaitEncodeUs = 0;
+    uint64_t m_stepRenderUs = 0;
+    int m_stepTextureIndex[2] = { -1, -1 };
 };

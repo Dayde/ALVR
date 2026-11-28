@@ -223,8 +223,16 @@ void OvrDirectModeComponent::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2])
 void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
     Debug("OvrDirectModeComponent::Present");
 
+    uint64_t lockStartUs = GetTimestampUs();
     m_presentMutex.lock();
     uint64_t presentStartUs = GetTimestampUs();
+    uint64_t sincePreviousUs = m_lastPresentStartUs ? presentStartUs - m_lastPresentStartUs : 0;
+    m_lastPresentStartUs = presentStartUs;
+    m_stepWaitEncodeUs = 0;
+    m_stepRenderUs = 0;
+    m_stepTextureIndex[0] = -1;
+    m_stepTextureIndex[1] = -1;
+    uint64_t acquireUs = 0;
     m_diag.presents++;
     if (m_targetTimestampNs == 0) {
         m_diag.noPoseMatch++;
@@ -260,10 +268,20 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         if (SUCCEEDED(pSyncTexture->QueryInterface(__uuidof(IDXGIKeyedMutex), (void**)&pKeyedMutex)
             )) {
             // TODO: Reasonable timeout and timeout handling
+            uint64_t acquireStartUs = GetTimestampUs();
             HRESULT hr = pKeyedMutex->AcquireSync(0, 10);
+            acquireUs = GetTimestampUs() - acquireStartUs;
             if (hr != S_OK) {
                 Debug(
                     "[VDispDvr] ACQUIRESYNC FAILED!!! hr=%d %p %ls", hr, hr, GetErrorStr(hr).c_str()
+                );
+                Info(
+                    "[b3w1 diag] sync texture not acquired (hr=0x%08x) after %.1f ms, frame not "
+                    "sent; lock wait %.1f ms, %.1f ms since previous Present",
+                    (unsigned)hr,
+                    acquireUs / 1000.0,
+                    (presentStartUs - lockStartUs) / 1000.0,
+                    sincePreviousUs / 1000.0
                 );
                 m_diag.acquireTimeouts++;
                 ReportDiagnostics();
@@ -290,6 +308,29 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
     }
 
     uint64_t presentUs = GetTimestampUs() - presentStartUs;
+    uint64_t lockWaitUs = presentStartUs - lockStartUs;
+    // 90 Hz is 11.1 ms per frame: log a Present that takes two frames, or comes after a gap of
+    // three, with where the time went
+    if (presentUs + lockWaitUs > 20'000 || sincePreviousUs > 33'000) {
+        uint64_t stepsUs = acquireUs + m_stepWaitEncodeUs + m_stepRenderUs;
+        Info(
+            "[b3w1 diag] slow Present %.1f ms: lock wait %.1f, sync texture %.1f, wait for "
+            "previous encode %.1f, render to encoder texture %.1f, rest %.1f; %.1f ms since "
+            "previous Present; textures L%d R%d, %u layers, target %llu%s",
+            (presentUs + lockWaitUs) / 1000.0,
+            lockWaitUs / 1000.0,
+            acquireUs / 1000.0,
+            m_stepWaitEncodeUs / 1000.0,
+            m_stepRenderUs / 1000.0,
+            (presentUs > stepsUs ? presentUs - stepsUs : 0) / 1000.0,
+            sincePreviousUs / 1000.0,
+            m_stepTextureIndex[0],
+            m_stepTextureIndex[1],
+            layerCount,
+            (unsigned long long)m_targetTimestampNs,
+            m_prevTargetTimestampNs == m_targetTimestampNs ? " (duplicate)" : ""
+        );
+    }
     if (presentUs > m_diag.maxPresentUs) {
         m_diag.maxPresentUs = presentUs;
     }
@@ -360,6 +401,9 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
             );
         } else {
             Texture[i][0] = it->second.first->textures[it->second.second];
+            if (i == 0) {
+                m_stepTextureIndex[0] = it->second.second;
+            }
             D3D11_TEXTURE2D_DESC desc;
             Texture[i][0]->GetDesc(&desc);
 
@@ -379,6 +423,9 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
                 Texture[i][0].Reset();
             } else {
                 Texture[i][1] = it->second.first->textures[it->second.second];
+                if (i == 0) {
+                    m_stepTextureIndex[1] = it->second.second;
+                }
             }
         }
 
@@ -395,7 +442,10 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
     if (m_pEncoder) {
         // Wait for the encoder to be ready.  This is important because the encoder thread
         // blocks on transmit which uses our shared d3d context (which is not thread safe).
+        uint64_t waitStartUs = GetTimestampUs();
         m_pEncoder->WaitForEncode();
+        uint64_t renderStartUs = GetTimestampUs();
+        m_stepWaitEncodeUs = renderStartUs - waitStartUs;
 
         std::string debugText;
 
@@ -415,5 +465,6 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
         );
 
         m_pD3DRender->GetContext()->Flush();
+        m_stepRenderUs = GetTimestampUs() - renderStartUs;
     }
 }
