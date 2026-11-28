@@ -61,6 +61,9 @@ public:
 
     void WaitForEncode();
 
+    // b3w1 diagnostics: the texture the encoder reads
+    ComPtr<ID3D11Texture2D> GetInputTexture() { return m_FrameRender->GetTexture(); }
+
     void OnStreamStart();
 
     void InsertIDR();

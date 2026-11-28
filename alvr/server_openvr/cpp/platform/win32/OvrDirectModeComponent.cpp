@@ -1,5 +1,7 @@
 #include "OvrDirectModeComponent.h"
 
+#include <cmath>
+
 OvrDirectModeComponent::OvrDirectModeComponent(
     std::shared_ptr<CD3DRender> pD3DRender, std::shared_ptr<PoseHistory> poseHistory
 )
@@ -366,6 +368,18 @@ void OvrDirectModeComponent::ReportDiagnostics() {
         m_diag.bothEyesOneSet,
         m_diag.maxPresentUs / 1000.0
     );
+    Info(
+        "[b3w1 diag] brightness: SteamVR texture min %.3f (%u readbacks missed), encoder input "
+        "min %.3f (%u readbacks missed)",
+        m_sourceProbe.minMean,
+        m_sourceProbe.readbackMisses,
+        m_encoderProbe.minMean,
+        m_encoderProbe.readbackMisses
+    );
+    m_sourceProbe.minMean = 2.0;
+    m_sourceProbe.readbackMisses = 0;
+    m_encoderProbe.minMean = 2.0;
+    m_encoderProbe.readbackMisses = 0;
     m_diag = Diagnostics();
     m_diag.periodStartUs = nowUs;
 }
@@ -466,5 +480,174 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
 
         m_pD3DRender->GetContext()->Flush();
         m_stepRenderUs = GetTimestampUs() - renderStartUs;
+
+        // Still inside the sync texture's AcquireSync, and before the encoder thread starts
+        if (layerCount > 0 && pTexture[0][0]) {
+            m_sourceProbe.Sample(m_pD3DRender->GetContext(), pTexture[0][0], submitFrameIndex);
+        }
+        auto encoderInput = m_pEncoder->GetInputTexture();
+        if (encoderInput) {
+            m_encoderProbe.Sample(m_pD3DRender->GetContext(), encoderInput.Get(), submitFrameIndex);
+        }
     }
+}
+
+static float HalfToFloat(uint16_t h) {
+    uint32_t sign = (h >> 15) & 1, exponent = (h >> 10) & 0x1f, mantissa = h & 0x3ff;
+    float value;
+    if (exponent == 0) {
+        value = mantissa / 1024.0f / 16384.0f;
+    } else if (exponent == 31) {
+        value = 65504.0f;
+    } else {
+        value = ldexpf(1.0f + mantissa / 1024.0f, (int)exponent - 15);
+    }
+    return sign ? -value : value;
+}
+
+// Mean of the colour channels in 0..1, or -1 for a format this can't read
+static double MeanBrightness(const D3D11_MAPPED_SUBRESOURCE& mapped, DXGI_FORMAT format, UINT size) {
+    double sum = 0;
+    for (UINT y = 0; y < size; y++) {
+        const uint8_t* row = (const uint8_t*)mapped.pData + y * mapped.RowPitch;
+        for (UINT x = 0; x < size; x++) {
+            switch (format) {
+            case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+            case DXGI_FORMAT_R8G8B8A8_UNORM:
+            case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+            case DXGI_FORMAT_B8G8R8A8_UNORM:
+            case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+            case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+            case DXGI_FORMAT_B8G8R8X8_UNORM:
+            case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: {
+                const uint8_t* p = row + x * 4;
+                sum += (p[0] + p[1] + p[2]) / (3.0 * 255.0);
+                break;
+            }
+            case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+            case DXGI_FORMAT_R10G10B10A2_UNORM: {
+                uint32_t v = ((const uint32_t*)row)[x];
+                sum += ((v & 0x3ff) + ((v >> 10) & 0x3ff) + ((v >> 20) & 0x3ff)) / (3.0 * 1023.0);
+                break;
+            }
+            case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+            case DXGI_FORMAT_R16G16B16A16_FLOAT: {
+                const uint16_t* p = (const uint16_t*)row + x * 4;
+                sum += (HalfToFloat(p[0]) + HalfToFloat(p[1]) + HalfToFloat(p[2])) / 3.0;
+                break;
+            }
+            default:
+                return -1.0;
+            }
+        }
+    }
+    return sum / (size * size);
+}
+
+void OvrDirectModeComponent::BrightnessProbe::Sample(
+    ID3D11DeviceContext* ctx, ID3D11Texture2D* tex, uint64_t target
+) {
+    D3D11_TEXTURE2D_DESC desc;
+    tex->GetDesc(&desc);
+    if (desc.SampleDesc.Count != 1 || desc.Width < SIZE || desc.Height < SIZE) {
+        if (!unsupportedLogged) {
+            Info(
+                "[b3w1 diag] %s: cannot sample (%ux%u, %u samples)",
+                name,
+                desc.Width,
+                desc.Height,
+                desc.SampleDesc.Count
+            );
+            unsupportedLogged = true;
+        }
+        return;
+    }
+
+    if (desc.Format != format) {
+        ComPtr<ID3D11Device> device;
+        ctx->GetDevice(&device);
+        D3D11_TEXTURE2D_DESC s = {};
+        s.Width = SIZE;
+        s.Height = SIZE;
+        s.MipLevels = 1;
+        s.ArraySize = 1;
+        s.Format = desc.Format;
+        s.SampleDesc.Count = 1;
+        s.Usage = D3D11_USAGE_STAGING;
+        s.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        for (int i = 0; i < SLOTS; i++) {
+            staging[i].Reset();
+            pending[i] = false;
+            if (FAILED(device->CreateTexture2D(&s, nullptr, &staging[i]))) {
+                Info("[b3w1 diag] %s: cannot create staging texture, format %d", name, desc.Format);
+                format = desc.Format;
+                unsupportedLogged = true;
+                return;
+            }
+        }
+        Info("[b3w1 diag] %s: sampling format %d, %ux%u", name, desc.Format, desc.Width, desc.Height);
+        format = desc.Format;
+    }
+    if (!staging[next]) {
+        return;
+    }
+
+    // Read the oldest sample (SLOTS frames ago) before reusing its slot
+    if (pending[next]) {
+        D3D11_MAPPED_SUBRESOURCE mapped;
+        HRESULT hr = ctx->Map(staging[next].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+        if (SUCCEEDED(hr)) {
+            double mean = MeanBrightness(mapped, format, SIZE);
+            ctx->Unmap(staging[next].Get(), 0);
+            if (mean < 0) {
+                if (!unsupportedLogged) {
+                    Info("[b3w1 diag] %s: cannot read format %d", name, format);
+                    unsupportedLogged = true;
+                }
+            } else {
+                if (mean < minMean) {
+                    minMean = mean;
+                }
+                if (mean < 0.01) {
+                    if (lastMean >= 0.05) {
+                        Info(
+                            "[b3w1 diag] %s went black: mean %.3f (previous %.3f), target %llu",
+                            name,
+                            mean,
+                            lastMean,
+                            (unsigned long long)targets[next]
+                        );
+                    }
+                    blackFrames++;
+                } else if (blackFrames > 0 && mean >= 0.05) {
+                    Info(
+                        "[b3w1 diag] %s back from black after %u sampled frames: mean %.3f, "
+                        "target %llu",
+                        name,
+                        blackFrames,
+                        mean,
+                        (unsigned long long)targets[next]
+                    );
+                    blackFrames = 0;
+                }
+                lastMean = mean;
+            }
+        } else {
+            readbackMisses++;
+        }
+        pending[next] = false;
+    }
+
+    UINT left = (UINT)(desc.Width * xFraction);
+    left = left >= SIZE / 2 ? left - SIZE / 2 : 0;
+    if (left + SIZE > desc.Width) {
+        left = desc.Width - SIZE;
+    }
+    UINT top = desc.Height / 2 - SIZE / 2;
+    D3D11_BOX box = { left, top, 0, left + SIZE, top + SIZE, 1 };
+    ctx->CopySubresourceRegion(staging[next].Get(), 0, 0, 0, 0, tex, 0, &box);
+    targets[next] = target;
+    pending[next] = true;
+    next = (next + 1) % SLOTS;
 }

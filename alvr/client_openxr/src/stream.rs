@@ -124,7 +124,7 @@ impl FrameDiagnostics {
         }
     }
 
-    fn frame(&mut self, is_new: bool) {
+    fn frame(&mut self, is_new: bool, timestamp: Duration) {
         let now = Instant::now();
         if is_new {
             self.new_frames += 1;
@@ -133,9 +133,10 @@ impl FrameDiagnostics {
                 self.max_gap = self.max_gap.max(gap);
                 if gap > Duration::from_millis(40) {
                     eprintln!(
-                        "{} [b3w1 diag] no new video frame for {:.0} ms",
+                        "{} [b3w1 diag] no new video frame for {:.0} ms, then target {}",
                         utc_now(),
-                        gap.as_secs_f64() * 1000.0
+                        gap.as_secs_f64() * 1000.0,
+                        timestamp.as_nanos()
                     );
                 }
             }
@@ -458,7 +459,7 @@ impl StreamContext {
                 )
             };
         let view_params = frame_metadata.view_params;
-        self.diagnostics.frame(!buffer_ptr.is_null());
+        self.diagnostics.frame(!buffer_ptr.is_null(), timestamp);
 
         let left_swapchain_idx = self.swapchains[0].acquire_image().unwrap();
         let right_swapchain_idx = self.swapchains[1].acquire_image().unwrap();

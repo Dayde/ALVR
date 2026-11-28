@@ -89,6 +89,33 @@ private:
     } m_diag;
     void ReportDiagnostics();
 
+    // b3w1 diagnostics: mean brightness of a small region of a texture, copied each frame and read
+    // back a few frames later so the GPU never stalls
+    struct BrightnessProbe {
+        static const int SLOTS = 4;
+        static const UINT SIZE = 32;
+        const char* name;
+        float xFraction; // horizontal centre of the region, as a fraction of the width
+        ComPtr<ID3D11Texture2D> staging[SLOTS];
+        uint64_t targets[SLOTS] = {};
+        bool pending[SLOTS] = {};
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        int next = 0;
+        bool unsupportedLogged = false;
+        double lastMean = -1.0;
+        uint32_t blackFrames = 0;
+        // per 5 s report
+        double minMean = 2.0;
+        uint32_t readbackMisses = 0;
+
+        BrightnessProbe(const char* name, float xFraction)
+            : name(name)
+            , xFraction(xFraction) { }
+        void Sample(ID3D11DeviceContext* ctx, ID3D11Texture2D* tex, uint64_t target);
+    };
+    BrightnessProbe m_sourceProbe { "SteamVR left eye texture", 0.5f };
+    BrightnessProbe m_encoderProbe { "encoder input", 0.25f };
+
     // b3w1 diagnostics: steps of the current Present, logged when it is slow
     uint64_t m_lastPresentStartUs = 0;
     uint64_t m_stepWaitEncodeUs = 0;

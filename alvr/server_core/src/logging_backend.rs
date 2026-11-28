@@ -68,10 +68,10 @@ pub fn init_logging(session_log_path: Option<PathBuf>, crash_log_path: Option<Pa
 
     log_dispatch = if let Some(path) = session_log_path {
         log_dispatch.chain(
+            // b3w1 diagnostics: append, so a SteamVR restart keeps the log of the session before
             fs::OpenOptions::new()
-                .write(true)
                 .create(true)
-                .truncate(true)
+                .append(true)
                 .open(path)
                 .unwrap(),
         )
