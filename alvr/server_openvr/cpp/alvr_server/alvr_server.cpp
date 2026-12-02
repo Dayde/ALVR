@@ -514,6 +514,8 @@ void SetButton(unsigned long long buttonID, FfiButtonValue value) {
 }
 
 void SetProximityState(bool headset_is_worn) {
+    // b3w1 diagnostics: SteamVR blanks the view while the headset reports not worn
+    Info("[b3w1 diag] proximity from client: headset %s", headset_is_worn ? "worn" : "NOT worn");
     if (g_driver_provider.hmd) {
         g_driver_provider.hmd->SetProximityState(headset_is_worn);
     }

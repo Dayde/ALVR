@@ -622,6 +622,12 @@ pub fn entry_point() -> Result<()> {
                     }
                     xr::Event::UserPresenceChangedEXT(event) => {
                         debug!("user present: {:?}", event.is_user_present());
+                        // b3w1 diagnostics: forwarded to SteamVR's proximity sensor
+                        eprintln!(
+                            "{} [b3w1 diag] OpenXR user presence: {}",
+                            crate::stream::utc_now(),
+                            if event.is_user_present() { "present" } else { "NOT present" }
+                        );
                         headset_is_worn = event.is_user_present();
 
                         core_context.send_proximity_state(event.is_user_present());
@@ -670,6 +676,11 @@ pub fn entry_point() -> Result<()> {
                         stream_context = Some(context);
 
                         core_context.send_proximity_state(headset_is_worn);
+                        eprintln!(
+                            "{} [b3w1 diag] stream started, headset worn sent: {}",
+                            crate::stream::utc_now(),
+                            headset_is_worn
+                        );
                     }
                     ClientCoreEvent::StreamingStopped => {
                         if passthrough_layer.is_none() {
