@@ -1,6 +1,8 @@
 #include "OvrDirectModeComponent.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 
 OvrDirectModeComponent::OvrDirectModeComponent(
     std::shared_ptr<CD3DRender> pD3DRender, std::shared_ptr<PoseHistory> poseHistory
@@ -234,6 +236,8 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
     m_stepRenderUs = 0;
     m_stepTextureIndex[0] = -1;
     m_stepTextureIndex[1] = -1;
+    // Two frames at 90 Hz: SteamVR's WaitForAcquire has likely given up on the previous frame
+    m_stepLate = sincePreviousUs > 22'000;
     uint64_t acquireUs = 0;
     m_diag.presents++;
     if (m_targetTimestampNs == 0) {
@@ -369,17 +373,24 @@ void OvrDirectModeComponent::ReportDiagnostics() {
         m_diag.maxPresentUs / 1000.0
     );
     Info(
-        "[b3w1 diag] brightness: SteamVR texture min %.3f (%u readbacks missed), encoder input "
-        "min %.3f (%u readbacks missed)",
-        m_sourceProbe.minMean,
-        m_sourceProbe.readbackMisses,
+        "[b3w1 diag] grid: %u late Presents; frames with cells turning black: left %u, right %u, "
+        "encoder input %u; darkest whole-grid mean %.3f / %.3f / %.3f; readbacks missed %u / %u / "
+        "%u",
+        m_latePresents,
+        m_leftProbe.cellsTurnedBlackFrames,
+        m_rightProbe.cellsTurnedBlackFrames,
+        m_encoderProbe.cellsTurnedBlackFrames,
+        m_leftProbe.minMean,
+        m_rightProbe.minMean,
         m_encoderProbe.minMean,
+        m_leftProbe.readbackMisses,
+        m_rightProbe.readbackMisses,
         m_encoderProbe.readbackMisses
     );
-    m_sourceProbe.minMean = 2.0;
-    m_sourceProbe.readbackMisses = 0;
-    m_encoderProbe.minMean = 2.0;
-    m_encoderProbe.readbackMisses = 0;
+    m_latePresents = 0;
+    m_leftProbe.ResetPeriod();
+    m_rightProbe.ResetPeriod();
+    m_encoderProbe.ResetPeriod();
     m_diag = Diagnostics();
     m_diag.periodStartUs = nowUs;
 }
@@ -460,6 +471,13 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
         m_pEncoder->WaitForEncode();
         uint64_t renderStartUs = GetTimestampUs();
         m_stepWaitEncodeUs = renderStartUs - waitStartUs;
+        // Waiting more than a frame for the encoder holds the sync texture past SteamVR's timeout
+        if (m_stepWaitEncodeUs > 11'000) {
+            m_stepLate = true;
+        }
+        if (m_stepLate) {
+            m_latePresents++;
+        }
 
         std::string debugText;
 
@@ -481,13 +499,20 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
         m_pD3DRender->GetContext()->Flush();
         m_stepRenderUs = GetTimestampUs() - renderStartUs;
 
-        // Still inside the sync texture's AcquireSync, and before the encoder thread starts
+        // Still inside the sync texture's AcquireSync, and before the encoder thread starts. The
+        // encoder input is exactly what gets encoded; the SteamVR textures say whether it was
+        // already wrong there.
+        auto ctx = m_pD3DRender->GetContext();
         if (layerCount > 0 && pTexture[0][0]) {
-            m_sourceProbe.Sample(m_pD3DRender->GetContext(), pTexture[0][0], submitFrameIndex);
+            m_leftProbe.Sample(ctx, pTexture[0][0], bounds[0][0], submitFrameIndex, m_stepLate);
+        }
+        if (layerCount > 0 && pTexture[0][1]) {
+            m_rightProbe.Sample(ctx, pTexture[0][1], bounds[0][1], submitFrameIndex, m_stepLate);
         }
         auto encoderInput = m_pEncoder->GetInputTexture();
         if (encoderInput) {
-            m_encoderProbe.Sample(m_pD3DRender->GetContext(), encoderInput.Get(), submitFrameIndex);
+            vr::VRTextureBounds_t whole = { 0.0f, 0.0f, 1.0f, 1.0f };
+            m_encoderProbe.Sample(ctx, encoderInput.Get(), whole, submitFrameIndex, m_stepLate);
         }
     }
 }
@@ -505,12 +530,15 @@ static float HalfToFloat(uint16_t h) {
     return sign ? -value : value;
 }
 
-// Mean of the colour channels in 0..1, or -1 for a format this can't read
-static double MeanBrightness(const D3D11_MAPPED_SUBRESOURCE& mapped, DXGI_FORMAT format, UINT size) {
+// Mean of the colour channels in 0..1 over a size x size square at (x0, y0), or -1 for a format
+// this can't read
+static double MeanBrightness(
+    const D3D11_MAPPED_SUBRESOURCE& mapped, DXGI_FORMAT format, UINT x0, UINT y0, UINT size
+) {
     double sum = 0;
-    for (UINT y = 0; y < size; y++) {
+    for (UINT y = y0; y < y0 + size; y++) {
         const uint8_t* row = (const uint8_t*)mapped.pData + y * mapped.RowPitch;
-        for (UINT x = 0; x < size; x++) {
+        for (UINT x = x0; x < x0 + size; x++) {
             switch (format) {
             case DXGI_FORMAT_R8G8B8A8_TYPELESS:
             case DXGI_FORMAT_R8G8B8A8_UNORM:
@@ -545,19 +573,143 @@ static double MeanBrightness(const D3D11_MAPPED_SUBRESOURCE& mapped, DXGI_FORMAT
     return sum / (size * size);
 }
 
-void OvrDirectModeComponent::BrightnessProbe::Sample(
-    ID3D11DeviceContext* ctx, ID3D11Texture2D* tex, uint64_t target
+void OvrDirectModeComponent::GridProbe::ResetPeriod() {
+    minMean = 2.0;
+    readbackMisses = 0;
+    cellsTurnedBlackFrames = 0;
+    lines = 0;
+}
+
+void OvrDirectModeComponent::GridProbe::Read(const D3D11_MAPPED_SUBRESOURCE& mapped, int slot) {
+    const double BLACK = 0.01, LIT = 0.05;
+    double cells[CELLS];
+    double sum = 0;
+    int black = 0, turnedBlack = 0;
+    for (UINT i = 0; i < CELLS; i++) {
+        double m = MeanBrightness(mapped, format, (i % GRID) * CELL, (i / GRID) * CELL, CELL);
+        if (m < 0) {
+            if (!unsupportedLogged) {
+                Info("[b3w1 diag] %s: cannot read format %d", name, format);
+                unsupportedLogged = true;
+            }
+            return;
+        }
+        cells[i] = m;
+        sum += m;
+        if (m < BLACK) {
+            black++;
+            if (haveLast && lastCells[i] >= LIT) {
+                turnedBlack++;
+            }
+        }
+    }
+    double mean = sum / CELLS;
+    if (mean < minMean) {
+        minMean = mean;
+    }
+
+    // One row of the grid per group, top to bottom: X turned black in this frame, x was already
+    // black, . is lit
+    char map[CELLS + GRID];
+    int n = 0;
+    for (UINT i = 0; i < CELLS; i++) {
+        if (i > 0 && i % GRID == 0) {
+            map[n++] = '/';
+        }
+        bool isBlack = cells[i] < BLACK;
+        map[n++] = !isBlack ? '.' : (haveLast && lastCells[i] >= LIT ? 'X' : 'x');
+    }
+    map[n] = 0;
+
+    // Two cells, so one dark object moving across a cell edge does not count
+    if (turnedBlack >= 2) {
+        cellsTurnedBlackFrames++;
+        if (lines++ < MAX_LINES) {
+            Info(
+                "[b3w1 diag] %s: %d cells turned black, %d of %u black, grid mean %.3f (previous "
+                "%.3f)%s, target %llu, grid %s",
+                name,
+                turnedBlack,
+                black,
+                CELLS,
+                mean,
+                lastMean,
+                late[slot] ? ", after a late Present" : "",
+                (unsigned long long)targets[slot],
+                map
+            );
+        }
+    } else if (late[slot] && lines++ < MAX_LINES) {
+        double darkest = 2.0;
+        for (UINT i = 0; i < CELLS; i++) {
+            darkest = cells[i] < darkest ? cells[i] : darkest;
+        }
+        Info(
+            "[b3w1 diag] %s after a late Present: no cells turned black, %d of %u black, darkest "
+            "cell %.3f, grid mean %.3f, target %llu",
+            name,
+            black,
+            CELLS,
+            darkest,
+            mean,
+            (unsigned long long)targets[slot]
+        );
+    }
+
+    if (mean < BLACK) {
+        if (lastMean >= LIT) {
+            Info(
+                "[b3w1 diag] %s went black: grid mean %.3f (previous %.3f), target %llu",
+                name,
+                mean,
+                lastMean,
+                (unsigned long long)targets[slot]
+            );
+        }
+        blackFrames++;
+    } else if (blackFrames > 0 && mean >= LIT) {
+        Info(
+            "[b3w1 diag] %s back from black after %u sampled frames: grid mean %.3f, target %llu",
+            name,
+            blackFrames,
+            mean,
+            (unsigned long long)targets[slot]
+        );
+        blackFrames = 0;
+    }
+    lastMean = mean;
+    memcpy(lastCells, cells, sizeof(cells));
+    haveLast = true;
+}
+
+void OvrDirectModeComponent::GridProbe::Sample(
+    ID3D11DeviceContext* ctx,
+    ID3D11Texture2D* tex,
+    const vr::VRTextureBounds_t& bounds,
+    uint64_t target,
+    bool lateFrame
 ) {
     D3D11_TEXTURE2D_DESC desc;
     tex->GetDesc(&desc);
-    if (desc.SampleDesc.Count != 1 || desc.Width < SIZE || desc.Height < SIZE) {
+    // The region the bounds select; SteamVR may flip it, so order the edges
+    float u0 = (std::min)(bounds.uMin, bounds.uMax), u1 = (std::max)(bounds.uMin, bounds.uMax);
+    float v0 = (std::min)(bounds.vMin, bounds.vMax), v1 = (std::max)(bounds.vMin, bounds.vMax);
+    UINT left = (UINT)((std::max)(0.0f, u0) * desc.Width);
+    UINT top = (UINT)((std::max)(0.0f, v0) * desc.Height);
+    UINT right = (UINT)((std::min)(1.0f, u1) * desc.Width);
+    UINT bottom = (UINT)((std::min)(1.0f, v1) * desc.Height);
+    if (desc.SampleDesc.Count != 1 || right < left + GRID * CELL || bottom < top + GRID * CELL) {
         if (!unsupportedLogged) {
             Info(
-                "[b3w1 diag] %s: cannot sample (%ux%u, %u samples)",
+                "[b3w1 diag] %s: cannot sample (%ux%u, %u samples, region %u,%u-%u,%u)",
                 name,
                 desc.Width,
                 desc.Height,
-                desc.SampleDesc.Count
+                desc.SampleDesc.Count,
+                left,
+                top,
+                right,
+                bottom
             );
             unsupportedLogged = true;
         }
@@ -568,8 +720,8 @@ void OvrDirectModeComponent::BrightnessProbe::Sample(
         ComPtr<ID3D11Device> device;
         ctx->GetDevice(&device);
         D3D11_TEXTURE2D_DESC s = {};
-        s.Width = SIZE;
-        s.Height = SIZE;
+        s.Width = GRID * CELL;
+        s.Height = GRID * CELL;
         s.MipLevels = 1;
         s.ArraySize = 1;
         s.Format = desc.Format;
@@ -586,8 +738,21 @@ void OvrDirectModeComponent::BrightnessProbe::Sample(
                 return;
             }
         }
-        Info("[b3w1 diag] %s: sampling format %d, %ux%u", name, desc.Format, desc.Width, desc.Height);
+        Info(
+            "[b3w1 diag] %s: sampling a %ux%u grid, format %d, %ux%u, region %u,%u-%u,%u",
+            name,
+            GRID,
+            GRID,
+            desc.Format,
+            desc.Width,
+            desc.Height,
+            left,
+            top,
+            right,
+            bottom
+        );
         format = desc.Format;
+        haveLast = false;
     }
     if (!staging[next]) {
         return;
@@ -598,56 +763,28 @@ void OvrDirectModeComponent::BrightnessProbe::Sample(
         D3D11_MAPPED_SUBRESOURCE mapped;
         HRESULT hr = ctx->Map(staging[next].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
         if (SUCCEEDED(hr)) {
-            double mean = MeanBrightness(mapped, format, SIZE);
+            Read(mapped, next);
             ctx->Unmap(staging[next].Get(), 0);
-            if (mean < 0) {
-                if (!unsupportedLogged) {
-                    Info("[b3w1 diag] %s: cannot read format %d", name, format);
-                    unsupportedLogged = true;
-                }
-            } else {
-                if (mean < minMean) {
-                    minMean = mean;
-                }
-                if (mean < 0.01) {
-                    if (lastMean >= 0.05) {
-                        Info(
-                            "[b3w1 diag] %s went black: mean %.3f (previous %.3f), target %llu",
-                            name,
-                            mean,
-                            lastMean,
-                            (unsigned long long)targets[next]
-                        );
-                    }
-                    blackFrames++;
-                } else if (blackFrames > 0 && mean >= 0.05) {
-                    Info(
-                        "[b3w1 diag] %s back from black after %u sampled frames: mean %.3f, "
-                        "target %llu",
-                        name,
-                        blackFrames,
-                        mean,
-                        (unsigned long long)targets[next]
-                    );
-                    blackFrames = 0;
-                }
-                lastMean = mean;
-            }
         } else {
             readbackMisses++;
+            // The next comparison would span two frames
+            haveLast = false;
         }
         pending[next] = false;
     }
 
-    UINT left = (UINT)(desc.Width * xFraction);
-    left = left >= SIZE / 2 ? left - SIZE / 2 : 0;
-    if (left + SIZE > desc.Width) {
-        left = desc.Width - SIZE;
+    // Each cell is centred in its share of the region
+    UINT stepX = (right - left) / GRID, stepY = (bottom - top) / GRID;
+    for (UINT i = 0; i < CELLS; i++) {
+        UINT x = left + (i % GRID) * stepX + (stepX - CELL) / 2;
+        UINT y = top + (i / GRID) * stepY + (stepY - CELL) / 2;
+        D3D11_BOX box = { x, y, 0, x + CELL, y + CELL, 1 };
+        ctx->CopySubresourceRegion(
+            staging[next].Get(), 0, (i % GRID) * CELL, (i / GRID) * CELL, 0, tex, 0, &box
+        );
     }
-    UINT top = desc.Height / 2 - SIZE / 2;
-    D3D11_BOX box = { left, top, 0, left + SIZE, top + SIZE, 1 };
-    ctx->CopySubresourceRegion(staging[next].Get(), 0, 0, 0, 0, tex, 0, &box);
     targets[next] = target;
+    late[next] = lateFrame;
     pending[next] = true;
     next = (next + 1) % SLOTS;
 }

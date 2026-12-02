@@ -89,32 +89,51 @@ private:
     } m_diag;
     void ReportDiagnostics();
 
-    // b3w1 diagnostics: mean brightness of a small region of a texture, copied each frame and read
-    // back a few frames later so the GPU never stalls
-    struct BrightnessProbe {
+    // b3w1 diagnostics: a grid of small cells spread over a region of a texture, copied each frame
+    // and read back a few frames later so the GPU never stalls. A torn or partly black frame shows
+    // as cells that turn black from one sampled frame to the next.
+    struct GridProbe {
         static const int SLOTS = 4;
-        static const UINT SIZE = 32;
+        static const UINT GRID = 8;  // cells per row and per column
+        static const UINT CELL = 8;  // pixels per cell side
+        static const UINT CELLS = GRID * GRID;
+        static const uint32_t MAX_LINES = 20; // per 5 s, so a dark scene cannot flood the log
         const char* name;
-        float xFraction; // horizontal centre of the region, as a fraction of the width
         ComPtr<ID3D11Texture2D> staging[SLOTS];
         uint64_t targets[SLOTS] = {};
+        bool late[SLOTS] = {};
         bool pending[SLOTS] = {};
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
         int next = 0;
         bool unsupportedLogged = false;
+        double lastCells[CELLS] = {};
+        bool haveLast = false;
         double lastMean = -1.0;
         uint32_t blackFrames = 0;
         // per 5 s report
         double minMean = 2.0;
         uint32_t readbackMisses = 0;
+        uint32_t cellsTurnedBlackFrames = 0;
+        uint32_t lines = 0;
 
-        BrightnessProbe(const char* name, float xFraction)
-            : name(name)
-            , xFraction(xFraction) { }
-        void Sample(ID3D11DeviceContext* ctx, ID3D11Texture2D* tex, uint64_t target);
+        GridProbe(const char* name)
+            : name(name) { }
+        void Sample(
+            ID3D11DeviceContext* ctx,
+            ID3D11Texture2D* tex,
+            const vr::VRTextureBounds_t& bounds,
+            uint64_t target,
+            bool lateFrame
+        );
+        void Read(const D3D11_MAPPED_SUBRESOURCE& mapped, int slot);
+        void ResetPeriod();
     };
-    BrightnessProbe m_sourceProbe { "SteamVR left eye texture", 0.5f };
-    BrightnessProbe m_encoderProbe { "encoder input", 0.25f };
+    GridProbe m_leftProbe { "SteamVR left eye" };
+    GridProbe m_rightProbe { "SteamVR right eye" };
+    GridProbe m_encoderProbe { "encoder input" };
+    // The current Present came late or waited for a slow encode: SteamVR may have rendered ahead
+    bool m_stepLate = false;
+    uint32_t m_latePresents = 0;
 
     // b3w1 diagnostics: steps of the current Present, logged when it is slow
     uint64_t m_lastPresentStartUs = 0;
