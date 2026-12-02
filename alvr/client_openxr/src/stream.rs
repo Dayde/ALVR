@@ -164,7 +164,7 @@ impl FrameDiagnostics {
 }
 
 // HH:MM:SS.mmm in UTC, like the timestamps of the other client log lines
-fn utc_now() -> String {
+pub(crate) fn utc_now() -> String {
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
