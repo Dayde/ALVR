@@ -36,7 +36,11 @@ use std::{
     collections::VecDeque,
     ffi::{CString, OsStr, c_char, c_void},
     ptr,
-    sync::{Once, mpsc},
+    sync::{
+        Once,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -46,6 +50,7 @@ const FOVEATION_CENTER_HISTORY_CAPACITY: usize = 360;
 static SERVER_CORE_CONTEXT: RwLock<Option<ServerCoreContext>> = RwLock::new(None);
 static LOCAL_VIEW_PARAMS: RwLock<[ViewParams; 2]> = RwLock::new([ViewParams::DUMMY; 2]);
 static HEAD_POSE_QUEUE: Mutex<VecDeque<(Duration, Pose)>> = Mutex::new(VecDeque::new());
+static KEYFRAME_LOST: AtomicBool = AtomicBool::new(false);
 static FOVEATION_CENTER_QUEUE: Mutex<VecDeque<(Duration, [[f32; 2]; 2])>> =
     Mutex::new(VecDeque::new());
 static EYE_TRACKED_FOVEATION: Mutex<Option<EyeTrackedFoveation>> = Mutex::new(None);
@@ -628,9 +633,19 @@ extern "C" fn send_video(timestamp_ns: u64, buffer_ptr: *mut u8, len: i32, is_id
             .iter()
             .find_map(|(ts, pose)| (*ts == timestamp).then_some(*pose))
         else {
-            // We can't submit the frame without its pose
+            // We can't submit the frame without its pose. If it is a keyframe, the stream
+            // stays blocked: the streamer sends nothing until a keyframe went out, and the
+            // client asks for one only once it gets video. Ask for a new keyframe as soon as
+            // frames have poses again, rather than for every frame until then.
+            if is_idr {
+                KEYFRAME_LOST.store(true, Ordering::Relaxed);
+            }
             return;
         };
+
+        if KEYFRAME_LOST.swap(false, Ordering::Relaxed) {
+            unsafe { RequestIDR() };
+        }
 
         let local_views_params = LOCAL_VIEW_PARAMS.read();
 
