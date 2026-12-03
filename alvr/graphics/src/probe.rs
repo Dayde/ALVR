@@ -32,6 +32,9 @@ pub struct GridProbe {
     slots: [Slot; SLOTS],
     next: usize,
     last_cells: [[f32; CELLS]; 2],
+    // Mean of each sampled row, top first, to catch thin full-width bands that cells average out
+    last_rows: [[f32; POINTS as usize]; 2],
+    band_frames: [u32; 2],
     have_last: bool,
     // per 5 s report
     period_start: Instant,
@@ -101,6 +104,8 @@ impl GridProbe {
                 }),
                 next: 0,
                 last_cells: [[0.0; CELLS]; 2],
+                last_rows: [[0.0; POINTS as usize]; 2],
+                band_frames: [0; 2],
                 have_last: false,
                 period_start: Instant::now(),
                 frames: 0,
@@ -134,8 +139,12 @@ impl GridProbe {
                 gl.delete_sync(fence);
                 if status == gl::ALREADY_SIGNALED || status == gl::CONDITION_SATISFIED {
                     ck!(gl.bind_buffer(gl::PIXEL_PACK_BUFFER, Some(self.buffers[self.next])));
-                    let ptr =
-                        gl.map_buffer_range(gl::PIXEL_PACK_BUFFER, 0, 2 * EYE_BYTES, gl::MAP_READ_BIT);
+                    let ptr = gl.map_buffer_range(
+                        gl::PIXEL_PACK_BUFFER,
+                        0,
+                        2 * EYE_BYTES,
+                        gl::MAP_READ_BIT,
+                    );
                     if !ptr.is_null() {
                         let data = std::slice::from_raw_parts(ptr, (2 * EYE_BYTES) as usize);
                         let target = self.slots[self.next].target;
@@ -210,12 +219,15 @@ impl GridProbe {
         if self.period_start.elapsed().as_secs() >= 5 {
             eprintln!(
                 "{} [b3w1 diag] {} grid: {} frames, frames with cells turning black: left {}, \
-                 right {}; darkest grid mean {:.3} / {:.3}; readbacks missed {}",
+                 right {}; frames with full-width rows turning black: left {}, right {}; darkest \
+                 grid mean {:.3} / {:.3}; readbacks missed {}",
                 utc_now(),
                 self.name,
                 self.frames,
                 self.turned_black_frames[0],
                 self.turned_black_frames[1],
+                self.band_frames[0],
+                self.band_frames[1],
                 self.min_mean[0],
                 self.min_mean[1],
                 self.readback_misses
@@ -223,6 +235,7 @@ impl GridProbe {
             self.period_start = Instant::now();
             self.frames = 0;
             self.turned_black_frames = [0; 2];
+            self.band_frames = [0; 2];
             self.readback_misses = 0;
             self.min_mean = [2.0; 2];
             self.lines = 0;
@@ -231,16 +244,21 @@ impl GridProbe {
 
     fn read(&mut self, data: &[u8], target: u64) {
         let mut cells = [[0.0f32; CELLS]; 2];
+        let mut rows = [[0.0f32; POINTS as usize]; 2];
+        let mut row_max = [[0.0f32; POINTS as usize]; 2];
         let per_cell = (POINTS as usize / GRID).pow(2) as f32;
         for (eye, eye_cells) in cells.iter_mut().enumerate() {
             let base = eye * EYE_BYTES as usize;
             for y in 0..POINTS as usize {
+                let row = POINTS as usize - 1 - y;
                 for x in 0..POINTS as usize {
                     let p = base + (y * POINTS as usize + x) * 4;
                     let value = (data[p] as f32 + data[p + 1] as f32 + data[p + 2] as f32) / 765.0;
+                    rows[eye][row] += value / POINTS as f32;
+                    row_max[eye][row] = row_max[eye][row].max(value);
                     // GL rows start at the bottom: row 0 of the map is the top of the image
-                    let cell = (GRID - 1 - y * GRID / POINTS as usize) * GRID
-                        + x * GRID / POINTS as usize;
+                    let cell =
+                        (GRID - 1 - y * GRID / POINTS as usize) * GRID + x * GRID / POINTS as usize;
                     eye_cells[cell] += value / per_cell;
                 }
             }
@@ -284,7 +302,33 @@ impl GridProbe {
                 }
             }
         }
+        // A whole sampled row going black from lit, like a tear or a missing slice
+        for eye in 0..2 {
+            let turned_rows: Vec<usize> = (0..POINTS as usize)
+                .filter(|&r| {
+                    self.have_last && self.last_rows[eye][r] >= LIT && row_max[eye][r] < BLACK
+                })
+                .collect();
+            if !turned_rows.is_empty() {
+                self.band_frames[eye] += 1;
+                if self.lines < MAX_LINES {
+                    self.lines += 1;
+                    eprintln!(
+                        "{} [b3w1 diag] {} {} eye: {} of {} sampled rows turned fully black \
+                         (rows {:?}, row 0 at the top), target {target}",
+                        utc_now(),
+                        self.name,
+                        if eye == 0 { "left" } else { "right" },
+                        turned_rows.len(),
+                        POINTS,
+                        turned_rows,
+                    );
+                }
+            }
+        }
+
         self.last_cells = cells;
+        self.last_rows = rows;
         self.have_last = true;
     }
 }
