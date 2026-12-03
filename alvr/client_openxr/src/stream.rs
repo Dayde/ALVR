@@ -101,6 +101,9 @@ pub struct StreamContext {
     use_custom_reprojection: bool,
     display_times_ahead_count: u64,
     diagnostics: FrameDiagnostics,
+    // b3w1 diagnostics: how long the last render() waited for the decoder, and if it got a frame
+    pub(crate) last_decoder_wait: Duration,
+    pub(crate) last_got_frame: bool,
 }
 
 // b3w1 diagnostics: when new video frames arrive, printed to stderr (the client log) every 5 s.
@@ -159,6 +162,119 @@ impl FrameDiagnostics {
             self.new_frames = 0;
             self.repeated_frames = 0;
             self.max_gap = Duration::ZERO;
+        }
+    }
+}
+
+// b3w1 diagnostics: timing of each OpenXR frame of the stream, to see when the client misses
+// Monado's display slots. A frame is logged when it skips a display period or reaches
+// xrEndFrame less than 2 ms before its display time; a summary is printed every 5 s.
+pub(crate) struct LoopDiagnostics {
+    period_start: Instant,
+    last_display_time_ns: Option<i64>,
+    lines: u32,
+    frames: u32,
+    skipped_periods: u64,
+    late_submits: u32,
+    max_wait_frame: Duration,
+    max_decoder_wait: Duration,
+    max_render: Duration,
+    min_margin_ns: i64,
+}
+
+impl LoopDiagnostics {
+    const MAX_LINES: u32 = 30;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            period_start: Instant::now(),
+            last_display_time_ns: None,
+            lines: 0,
+            frames: 0,
+            skipped_periods: 0,
+            late_submits: 0,
+            max_wait_frame: Duration::ZERO,
+            max_decoder_wait: Duration::ZERO,
+            max_render: Duration::ZERO,
+            min_margin_ns: i64::MAX,
+        }
+    }
+
+    /// `margin_ns` is the predicted display time minus the runtime's clock right after
+    /// xrEndFrame: negative means the frame was submitted after it should have been shown.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn frame(
+        &mut self,
+        display_time_ns: i64,
+        display_period_ns: i64,
+        wait_frame: Duration,
+        decoder_wait: Duration,
+        got_frame: bool,
+        render: Duration,
+        margin_ns: Option<i64>,
+    ) {
+        self.frames += 1;
+        let skipped = match self.last_display_time_ns {
+            Some(last) if display_period_ns > 0 => {
+                let periods = ((display_time_ns - last) as f64 / display_period_ns as f64).round();
+                (periods as i64 - 1).max(0) as u64
+            }
+            _ => 0,
+        };
+        self.last_display_time_ns = Some(display_time_ns);
+        self.skipped_periods += skipped;
+        self.max_wait_frame = self.max_wait_frame.max(wait_frame);
+        self.max_decoder_wait = self.max_decoder_wait.max(decoder_wait);
+        self.max_render = self.max_render.max(render);
+        let late = margin_ns.is_some_and(|m| m < 0);
+        if late {
+            self.late_submits += 1;
+        }
+        if let Some(m) = margin_ns {
+            self.min_margin_ns = self.min_margin_ns.min(m);
+        }
+
+        let tight = margin_ns.is_some_and(|m| m < 2_000_000);
+        if (skipped > 0 || tight) && self.lines < Self::MAX_LINES {
+            self.lines += 1;
+            eprintln!(
+                "{} [b3w1 diag] frame: {} display periods skipped, wait_frame {:.1} ms, decoder \
+                 wait {:.1} ms ({}), render {:.1} ms, submitted {} before display time {}",
+                utc_now(),
+                skipped,
+                wait_frame.as_secs_f64() * 1000.0,
+                decoder_wait.as_secs_f64() * 1000.0,
+                if got_frame { "new frame" } else { "no frame, repeat" },
+                render.as_secs_f64() * 1000.0,
+                margin_ns.map_or("?".to_string(), |m| format!("{:.1} ms", m as f64 / 1e6)),
+                display_time_ns
+            );
+        }
+
+        let elapsed = self.period_start.elapsed();
+        if elapsed >= Duration::from_secs(5) {
+            eprintln!(
+                "{} [b3w1 diag] {:.1} s: {} OpenXR frames, {} display periods skipped, {} \
+                 submitted after their display time, max wait_frame {:.1} ms, max decoder wait \
+                 {:.1} ms, max render {:.1} ms, smallest margin {}",
+                utc_now(),
+                elapsed.as_secs_f64(),
+                self.frames,
+                self.skipped_periods,
+                self.late_submits,
+                self.max_wait_frame.as_secs_f64() * 1000.0,
+                self.max_decoder_wait.as_secs_f64() * 1000.0,
+                self.max_render.as_secs_f64() * 1000.0,
+                if self.min_margin_ns == i64::MAX {
+                    "?".to_string()
+                } else {
+                    format!("{:.1} ms", self.min_margin_ns as f64 / 1e6)
+                }
+            );
+            *self = Self {
+                last_display_time_ns: self.last_display_time_ns,
+                ..Self::new()
+            };
         }
     }
 }
@@ -325,6 +441,8 @@ impl StreamContext {
             decoder: None,
             display_times_ahead_count: 0,
             diagnostics: FrameDiagnostics::new(),
+            last_decoder_wait: Duration::ZERO,
+            last_got_frame: false,
         };
 
         this.update_reference_space();
@@ -431,12 +549,15 @@ impl StreamContext {
                 frame_interval.as_secs_f32() * DECODER_MAX_TIMEOUT_MULTIPLIER,
             );
         let mut frame_result = None;
+        let decoder_wait_start = Instant::now();
         if let Some((_, source)) = &mut self.decoder {
             while frame_result.is_none() && Instant::now() < frame_poll_deadline {
                 frame_result = source.get_frame();
                 thread::sleep(Duration::from_micros(500));
             }
         }
+        self.last_decoder_wait = decoder_wait_start.elapsed();
+        self.last_got_frame = frame_result.is_some();
 
         let (timestamp, frame_metadata, buffer_ptr) =
             if let Some((timestamp, buffer_ptr)) = frame_result {
