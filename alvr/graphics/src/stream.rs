@@ -5,6 +5,8 @@ use alvr_common::{
 };
 use alvr_session::{PassthroughMode, UpscalingConfig};
 use std::{cell::Cell, ffi::c_void, iter, mem, rc::Rc};
+#[cfg(target_os = "linux")]
+use std::cell::RefCell;
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor,
     BindGroupLayoutEntry, BindingResource, BindingType, Buffer, BufferBindingType,
@@ -57,6 +59,20 @@ pub struct StreamRenderer {
     foveated_encoding: Option<AlvrFoveatedEncodingParams>,
     foveation_buffer: Buffer,
     last_foveation_center_shifts: Cell<Option<[Vec2; 2]>>,
+    // b3w1 diagnostics: black cells in the decoded image and in what is handed to the runtime
+    #[cfg(target_os = "linux")]
+    probes: Option<StreamProbes>,
+    probe_target: Cell<u64>,
+}
+
+#[cfg(target_os = "linux")]
+struct StreamProbes {
+    decoded: RefCell<super::probe::GridProbe>,
+    output: RefCell<super::probe::GridProbe>,
+    staging_textures: [u32; 2],
+    staging_size: (i32, i32),
+    swapchain_textures: [Vec<u32>; 2],
+    target_size: (i32, i32),
 }
 
 impl StreamRenderer {
@@ -76,6 +92,8 @@ impl StreamRenderer {
     ) -> Self {
         let device = &context.device;
 
+        #[cfg(target_os = "linux")]
+        let target_format_gl = target_format;
         let target_format = super::gl_format_to_wgpu(target_format);
 
         let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -267,6 +285,20 @@ impl StreamRenderer {
             }
         }
 
+        #[cfg(target_os = "linux")]
+        let probes = Some(StreamProbes {
+            decoded: RefCell::new(super::probe::GridProbe::new(Rc::clone(&context), "decoded", false)),
+            output: RefCell::new(super::probe::GridProbe::new(
+                Rc::clone(&context),
+                "output",
+                target_format_gl == glow::SRGB8_ALPHA8,
+            )),
+            staging_textures: [staging_textures_gl[0].0.get(), staging_textures_gl[1].0.get()],
+            staging_size: (staging_resolution.x as i32, staging_resolution.y as i32),
+            swapchain_textures: swapchain_textures.clone(),
+            target_size: (target_view_resolution.x as i32, target_view_resolution.y as i32),
+        });
+
         let staging_renderer = StagingRenderer::new(
             Rc::clone(&context),
             staging_textures_gl.try_into().unwrap(),
@@ -282,7 +314,15 @@ impl StreamRenderer {
             foveated_encoding,
             foveation_buffer,
             last_foveation_center_shifts: Cell::new(None),
+            #[cfg(target_os = "linux")]
+            probes,
+            probe_target: Cell::new(0),
         }
+    }
+
+    /// b3w1 diagnostics: the timestamp of the frame rendered next, printed by the probes
+    pub fn set_probe_target(&self, timestamp_ns: u64) {
+        self.probe_target.set(timestamp_ns);
     }
 
     /// Runtime foveation centers must already be encoder-aligned. `None` uses the negotiated centers.
@@ -299,6 +339,15 @@ impl StreamRenderer {
         // if hardware_buffer is available copy stream to staging texture
         if !hardware_buffer.is_null() {
             self.staging_renderer.render(hardware_buffer);
+
+            #[cfg(target_os = "linux")]
+            if let Some(probes) = &self.probes {
+                probes.decoded.borrow_mut().sample(
+                    probes.staging_textures,
+                    probes.staging_size,
+                    self.probe_target.get(),
+                );
+            }
         }
 
         if let Some(config) = &self.foveated_encoding
@@ -393,6 +442,21 @@ impl StreamRenderer {
         }
 
         self.context.queue.submit(iter::once(encoder.finish()));
+
+        #[cfg(target_os = "linux")]
+        if let Some(probes) = &self.probes {
+            let indices = view_params.map(|p| p.swapchain_index as usize);
+            if let (Some(left), Some(right)) = (
+                probes.swapchain_textures[0].get(indices[0]),
+                probes.swapchain_textures[1].get(indices[1]),
+            ) {
+                probes.output.borrow_mut().sample(
+                    [*left, *right],
+                    probes.target_size,
+                    self.probe_target.get(),
+                );
+            }
+        }
     }
 }
 
