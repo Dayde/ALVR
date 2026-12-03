@@ -423,6 +423,12 @@ impl StreamContext {
             openxr_display_time = vsync_time;
         }
 
+        // Monado holds a layer for one more period when its display time is after the next vsync,
+        // even by a little
+        if cfg!(target_os = "linux") {
+            openxr_display_time = vsync_time;
+        }
+
         // (shinyquagsire23) I don't entirely trust runtimes to implement CompositionLayerProjectionView
         // correctly, but if we do trust them, avoid doing rotation ourselves. Otherwise, rerender.
         // Ex: YVR/PFDMR has issues with aspect ratio mismatches and passthrough compositing.
