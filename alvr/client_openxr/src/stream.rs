@@ -835,6 +835,10 @@ fn stream_input_loop(
             target_time,
             &last_view_params,
         ) else {
+            // The headset is not tracked. Stay paced, or every iteration missed meanwhile would
+            // run back to back once tracking returns and flood the streamer with packets.
+            deadline = Instant::now() + frame_interval / 3;
+            thread::sleep(frame_interval / 3);
             continue;
         };
 
@@ -946,7 +950,8 @@ fn stream_input_loop(
             core_ctx.send_buttons(button_entries);
         }
 
-        deadline += frame_interval / 3;
+        // Do not catch up on iterations missed during a stall: that would send a burst.
+        deadline = Instant::max(deadline + frame_interval / 3, Instant::now());
         thread::sleep(deadline.saturating_duration_since(Instant::now()));
     }
 }
