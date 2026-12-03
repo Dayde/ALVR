@@ -554,6 +554,7 @@ pub fn entry_point() -> Result<()> {
         let mut session_running = false;
         let mut exit_sent = false;
         let mut stream_context = None::<StreamContext>;
+        let mut loop_diagnostics = stream::LoopDiagnostics::new();
         let mut passthrough_layer = None;
 
         let mut event_storage = xr::EventDataBuffer::new();
@@ -751,6 +752,7 @@ pub fn entry_point() -> Result<()> {
                 }
             }
 
+            let wait_frame_start = std::time::Instant::now();
             let frame_state = match xr_frame_waiter.wait() {
                 Ok(state) => state,
                 Err(e) => {
@@ -758,6 +760,7 @@ pub fn entry_point() -> Result<()> {
                     panic!();
                 }
             };
+            let wait_frame_time = wait_frame_start.elapsed();
             let frame_interval =
                 Duration::from_nanos(frame_state.predicted_display_period.as_nanos() as _);
             let vsync_time =
@@ -779,11 +782,13 @@ pub fn entry_point() -> Result<()> {
             }
 
             // todo: allow rendering lobby and stream layers at the same time and add cross fade
+            let render_start = std::time::Instant::now();
             let (layer, display_time) = if let Some(stream) = &mut stream_context {
                 stream.render(frame_interval, vsync_time)
             } else {
                 (lobby.render(vsync_time), vsync_time)
             };
+            let render_time = render_start.elapsed();
 
             let layers: &[&xr::CompositionLayerBase<_>] =
                 if let Some(passthrough_layer) = &passthrough_layer {
@@ -804,6 +809,21 @@ pub fn entry_point() -> Result<()> {
                 layers,
             );
             FRAMES_SUBMITTED.fetch_add(1, Ordering::Relaxed);
+
+            if let Some(stream) = &stream_context {
+                let margin_ns = xr_runtime_now(&xr_instance).map(|now| {
+                    frame_state.predicted_display_time.as_nanos() - now.as_nanos()
+                });
+                loop_diagnostics.frame(
+                    frame_state.predicted_display_time.as_nanos(),
+                    frame_state.predicted_display_period.as_nanos(),
+                    wait_frame_time,
+                    stream.last_decoder_wait,
+                    stream.last_got_frame,
+                    render_time,
+                    margin_ns,
+                );
+            }
 
             if let Err(e) = res {
                 let time = to_xr_time(display_time);
