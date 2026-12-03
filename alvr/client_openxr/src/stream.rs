@@ -661,13 +661,9 @@ impl StreamContext {
             openxr_display_time = vsync_time;
         }
 
-        // b3w1 workaround: Monado shows short black frames when layers carry the frame's own
-        // target time, which under load often lands after the next vsync. Submitting every layer
-        // for the predicted vsync avoids them (Monado reprojects from the layer pose, not its
-        // time). B3W1_LAYER_AT_FRAME_TIME=1 restores the frame time, to reproduce the bug.
-        static LAYER_AT_FRAME_TIME: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("B3W1_LAYER_AT_FRAME_TIME").is_some());
-        if !*LAYER_AT_FRAME_TIME {
+        // Monado holds a layer for one more period when its display time is after the next vsync,
+        // even by a little.
+        if cfg!(target_os = "linux") {
             openxr_display_time = vsync_time;
         }
 
