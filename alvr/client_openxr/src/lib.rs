@@ -627,7 +627,11 @@ pub fn entry_point() -> Result<()> {
                         eprintln!(
                             "{} [b3w1 diag] OpenXR user presence: {}",
                             crate::stream::utc_now(),
-                            if event.is_user_present() { "present" } else { "NOT present" }
+                            if event.is_user_present() {
+                                "present"
+                            } else {
+                                "NOT present"
+                            }
                         );
                         headset_is_worn = event.is_user_present();
 
@@ -766,7 +770,9 @@ pub fn entry_point() -> Result<()> {
             let vsync_time =
                 Duration::from_nanos(frame_state.predicted_display_time.as_nanos() as _);
 
+            let begin_start = std::time::Instant::now();
             xr_frame_stream.begin().unwrap();
+            let begin_time = begin_start.elapsed();
 
             if !frame_state.should_render {
                 xr_frame_stream
@@ -803,17 +809,18 @@ pub fn entry_point() -> Result<()> {
             );
 
             graphics_context.make_current();
+            let end_start = std::time::Instant::now();
             let res = xr_frame_stream.end(
                 to_xr_time(display_time),
                 xr::EnvironmentBlendMode::OPAQUE,
                 layers,
             );
+            let end_time = end_start.elapsed();
             FRAMES_SUBMITTED.fetch_add(1, Ordering::Relaxed);
 
             if let Some(stream) = &stream_context {
-                let margin_ns = xr_runtime_now(&xr_instance).map(|now| {
-                    frame_state.predicted_display_time.as_nanos() - now.as_nanos()
-                });
+                let margin_ns = xr_runtime_now(&xr_instance)
+                    .map(|now| frame_state.predicted_display_time.as_nanos() - now.as_nanos());
                 loop_diagnostics.frame(
                     frame_state.predicted_display_time.as_nanos(),
                     frame_state.predicted_display_period.as_nanos(),
@@ -821,6 +828,9 @@ pub fn entry_point() -> Result<()> {
                     stream.last_decoder_wait,
                     stream.last_got_frame,
                     render_time,
+                    begin_time,
+                    end_time,
+                    display_time.as_nanos() as i64 - vsync_time.as_nanos() as i64,
                     margin_ns,
                 );
             }

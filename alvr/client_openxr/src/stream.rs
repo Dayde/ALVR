@@ -179,6 +179,10 @@ pub(crate) struct LoopDiagnostics {
     max_wait_frame: Duration,
     max_decoder_wait: Duration,
     max_render: Duration,
+    max_begin: Duration,
+    max_end: Duration,
+    max_display_offset_ns: i64,
+    min_display_offset_ns: i64,
     min_margin_ns: i64,
 }
 
@@ -196,6 +200,10 @@ impl LoopDiagnostics {
             max_wait_frame: Duration::ZERO,
             max_decoder_wait: Duration::ZERO,
             max_render: Duration::ZERO,
+            max_begin: Duration::ZERO,
+            max_end: Duration::ZERO,
+            max_display_offset_ns: i64::MIN,
+            min_display_offset_ns: i64::MAX,
             min_margin_ns: i64::MAX,
         }
     }
@@ -211,9 +219,16 @@ impl LoopDiagnostics {
         decoder_wait: Duration,
         got_frame: bool,
         render: Duration,
+        begin: Duration,
+        end: Duration,
+        display_offset_ns: i64,
         margin_ns: Option<i64>,
     ) {
         self.frames += 1;
+        self.max_begin = self.max_begin.max(begin);
+        self.max_end = self.max_end.max(end);
+        self.max_display_offset_ns = self.max_display_offset_ns.max(display_offset_ns);
+        self.min_display_offset_ns = self.min_display_offset_ns.min(display_offset_ns);
         let skipped = match self.last_display_time_ns {
             Some(last) if display_period_ns > 0 => {
                 let periods = ((display_time_ns - last) as f64 / display_period_ns as f64).round();
@@ -238,14 +253,22 @@ impl LoopDiagnostics {
         if (skipped > 0 || tight) && self.lines < Self::MAX_LINES {
             self.lines += 1;
             eprintln!(
-                "{} [b3w1 diag] frame: {} display periods skipped, wait_frame {:.1} ms, decoder \
-                 wait {:.1} ms ({}), render {:.1} ms, submitted {} before display time {}",
+                "{} [b3w1 diag] frame: {} display periods skipped, wait_frame {:.1} ms, begin \
+                 {:.1} ms, decoder wait {:.1} ms ({}), render {:.1} ms, end {:.1} ms, layer time \
+                 {:+.1} ms from vsync, submitted {} before display time {}",
                 utc_now(),
                 skipped,
                 wait_frame.as_secs_f64() * 1000.0,
+                begin.as_secs_f64() * 1000.0,
                 decoder_wait.as_secs_f64() * 1000.0,
-                if got_frame { "new frame" } else { "no frame, repeat" },
+                if got_frame {
+                    "new frame"
+                } else {
+                    "no frame, repeat"
+                },
                 render.as_secs_f64() * 1000.0,
+                end.as_secs_f64() * 1000.0,
+                display_offset_ns as f64 / 1e6,
                 margin_ns.map_or("?".to_string(), |m| format!("{:.1} ms", m as f64 / 1e6)),
                 display_time_ns
             );
@@ -256,7 +279,8 @@ impl LoopDiagnostics {
             eprintln!(
                 "{} [b3w1 diag] {:.1} s: {} OpenXR frames, {} display periods skipped, {} \
                  submitted after their display time, max wait_frame {:.1} ms, max decoder wait \
-                 {:.1} ms, max render {:.1} ms, smallest margin {}",
+                 {:.1} ms, max render {:.1} ms, max begin {:.1} ms, max end {:.1} ms, layer time \
+                 {:+.1}..{:+.1} ms from vsync, smallest margin {}",
                 utc_now(),
                 elapsed.as_secs_f64(),
                 self.frames,
@@ -265,6 +289,10 @@ impl LoopDiagnostics {
                 self.max_wait_frame.as_secs_f64() * 1000.0,
                 self.max_decoder_wait.as_secs_f64() * 1000.0,
                 self.max_render.as_secs_f64() * 1000.0,
+                self.max_begin.as_secs_f64() * 1000.0,
+                self.max_end.as_secs_f64() * 1000.0,
+                self.min_display_offset_ns as f64 / 1e6,
+                self.max_display_offset_ns as f64 / 1e6,
                 if self.min_margin_ns == i64::MAX {
                     "?".to_string()
                 } else {
@@ -630,6 +658,15 @@ impl StreamContext {
             }
             self.display_times_ahead_count += 1;
 
+            openxr_display_time = vsync_time;
+        }
+
+        // b3w1 experiment: Monado keeps a layer whose display time is ahead of its next vsync and
+        // blocks the next xrBeginFrame until then. B3W1_LAYER_AT_VSYNC=1 submits every layer for
+        // the predicted display time instead.
+        static LAYER_AT_VSYNC: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("B3W1_LAYER_AT_VSYNC").is_some());
+        if *LAYER_AT_VSYNC {
             openxr_display_time = vsync_time;
         }
 

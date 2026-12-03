@@ -25,7 +25,7 @@ use std::{
         mpsc::{self, RecvTimeoutError, TrySendError},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 // libva, from va/va.h. FFmpeg's VAAPI support already depends on it. Only used to query what the
@@ -733,12 +733,30 @@ fn decoder_loop(
     report_frame_decoded: impl Fn(Result<Duration>),
 ) {
     let mut consecutive_packet_errors = 0;
+    // b3w1 diagnostics: per-packet decode cost and bursts, like the v20 stats line
+    let mut stats_start = Instant::now();
+    let (mut packets, mut decoded, mut stale, mut burst, mut max_burst) =
+        (0u32, 0u32, 0u32, 0u32, 0u32);
+    let (mut decode_time, mut max_decode, mut max_idle) =
+        (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+    let mut last_packet_done = Instant::now();
     while running.value() {
         let (timestamp, nal) = match nal_receiver.recv_timeout(RUNNING_CHECK_INTERVAL) {
             Ok(packet) => packet,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
         };
+        let packet_start = Instant::now();
+        let idle = packet_start - last_packet_done;
+        max_idle = max_idle.max(idle);
+        // A packet that was already waiting when the previous one finished is part of a burst
+        if idle < Duration::from_micros(300) {
+            burst += 1;
+        } else {
+            burst = 1;
+        }
+        max_burst = max_burst.max(burst);
+        packets += 1;
 
         match decoder.send_nal(timestamp, &nal) {
             Ok(true) => consecutive_packet_errors = 0,
@@ -769,11 +787,13 @@ fn decoder_loop(
                         // Drop stale frames instead of adding latency
                         while frames.len() >= MAX_QUEUED_FRAMES {
                             frames.pop_front();
+                            stale += 1;
                             dbg_decoder!("Dropped stale decoded frame");
                         }
                         frames.push_back(frame);
                     }
 
+                    decoded += 1;
                     report_frame_decoded(Ok(timestamp));
                 }
                 Ok(None) => break,
@@ -782,6 +802,34 @@ fn decoder_loop(
                     return;
                 }
             }
+        }
+
+        last_packet_done = Instant::now();
+        let cost = last_packet_done - packet_start;
+        decode_time += cost;
+        max_decode = max_decode.max(cost);
+        let elapsed = stats_start.elapsed();
+        if elapsed >= Duration::from_secs(5) {
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            eprintln!(
+                "{:02}:{:02}:{:02}.{:03}Z [b3w1 diag] VAAPI decoder {:.1} s: {packets} packets, {decoded} frames, {stale} \
+                 stale frames dropped, {:.2} ms per packet, max {:.1} ms, longest burst \
+                 {max_burst} packets, longest idle {:.1} ms",
+                (ms / 3_600_000) % 24,
+                (ms / 60_000) % 60,
+                (ms / 1000) % 60,
+                ms % 1000,
+                elapsed.as_secs_f64(),
+                decode_time.as_secs_f64() * 1000.0 / packets.max(1) as f64,
+                max_decode.as_secs_f64() * 1000.0,
+                max_idle.as_secs_f64() * 1000.0,
+            );
+            stats_start = Instant::now();
+            (packets, decoded, stale, max_burst) = (0, 0, 0, 0);
+            (decode_time, max_decode, max_idle) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
         }
     }
 }

@@ -4,9 +4,9 @@ use alvr_common::{
     glam::{Mat4, UVec2, Vec2, Vec3, Vec4},
 };
 use alvr_session::{PassthroughMode, UpscalingConfig};
-use std::{cell::Cell, ffi::c_void, iter, mem, rc::Rc};
 #[cfg(target_os = "linux")]
 use std::cell::RefCell;
+use std::{cell::Cell, ffi::c_void, iter, mem, rc::Rc};
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor,
     BindGroupLayoutEntry, BindingResource, BindingType, Buffer, BufferBindingType,
@@ -287,16 +287,26 @@ impl StreamRenderer {
 
         #[cfg(target_os = "linux")]
         let probes = Some(StreamProbes {
-            decoded: RefCell::new(super::probe::GridProbe::new(Rc::clone(&context), "decoded", false)),
+            decoded: RefCell::new(super::probe::GridProbe::new(
+                Rc::clone(&context),
+                "decoded",
+                false,
+            )),
             output: RefCell::new(super::probe::GridProbe::new(
                 Rc::clone(&context),
                 "output",
                 target_format_gl == glow::SRGB8_ALPHA8,
             )),
-            staging_textures: [staging_textures_gl[0].0.get(), staging_textures_gl[1].0.get()],
+            staging_textures: [
+                staging_textures_gl[0].0.get(),
+                staging_textures_gl[1].0.get(),
+            ],
             staging_size: (staging_resolution.x as i32, staging_resolution.y as i32),
             swapchain_textures: swapchain_textures.clone(),
-            target_size: (target_view_resolution.x as i32, target_view_resolution.y as i32),
+            target_size: (
+                target_view_resolution.x as i32,
+                target_view_resolution.y as i32,
+            ),
         });
 
         let staging_renderer = StagingRenderer::new(
