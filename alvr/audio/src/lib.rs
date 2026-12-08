@@ -20,7 +20,15 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use rodio::{OutputStreamBuilder, Source};
-use std::{collections::VecDeque, sync::Arc, thread, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    thread,
+    time::Duration,
+};
 
 pub use cpal::Device;
 
@@ -245,6 +253,48 @@ fn downmix_audio(data: Vec<u8>, in_channels: u16, out_channels: u16) -> Vec<u8> 
     }
 }
 
+const VOLUME_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Lock-free gain shared between a polling thread and a real-time audio callback.
+#[derive(Clone)]
+pub(crate) struct SharedGain(Arc<AtomicU32>);
+
+impl SharedGain {
+    pub(crate) fn new(gain: f32) -> Self {
+        Self(Arc::new(AtomicU32::new(gain.to_bits())))
+    }
+
+    pub(crate) fn set(&self, gain: f32) {
+        let gain = if gain.is_finite() { gain.max(0.0) } else { 1.0 };
+        self.0.store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn get(&self) -> f32 {
+        f32::from_bits(self.0.load(Ordering::Relaxed))
+    }
+}
+
+/// Applies a gain to interleaved native-endian s16 samples, in place. The gain is ramped linearly
+/// from `from` to `to` over the buffer, so that volume changes do not produce clicks.
+pub(crate) fn apply_gain_s16(data: &mut [u8], channels_count: usize, from: f32, to: f32) {
+    if from == 1.0 && to == 1.0 {
+        return;
+    }
+
+    let frame_size = channels_count.max(1) * 2;
+    let frames_count = data.len() / frame_size;
+
+    for (f, frame) in data.chunks_exact_mut(frame_size).enumerate() {
+        let gain = from + (to - from) * (f + 1) as f32 / frames_count as f32;
+
+        for sample in frame.chunks_exact_mut(2) {
+            let value = i16::from_ne_bytes([sample[0], sample[1]]) as f32 * gain;
+            let value = value.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            sample.copy_from_slice(&value.to_ne_bytes());
+        }
+    }
+}
+
 #[allow(unused_variables)]
 pub fn record_audio_blocking(
     is_running: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -252,7 +302,10 @@ pub fn record_audio_blocking(
     device: &Device,
     channels_count: u16,
     mute: bool,
+    get_volume: impl Fn() -> f32,
 ) -> Result<()> {
+    let shared_gain = SharedGain::new(get_volume());
+
     let config = device
         .default_input_config()
         // On Windows, loopback devices are not recognized as input devices. Use output config.
@@ -284,6 +337,8 @@ pub fn record_audio_blocking(
         {
             let state = Arc::clone(&state);
             let is_running = Arc::clone(&is_running);
+            let shared_gain = shared_gain.clone();
+            let mut applied_gain = shared_gain.get();
             move |data, _| {
                 let data = if config.sample_format() == SampleFormat::F32 {
                     data.bytes()
@@ -299,7 +354,16 @@ pub fn record_audio_blocking(
                     data.bytes().to_vec()
                 };
 
-                let data = downmix_audio(data, config.channels(), channels_count);
+                let mut data = downmix_audio(data, config.channels(), channels_count);
+
+                let target_gain = shared_gain.get();
+                apply_gain_s16(
+                    &mut data,
+                    channels_count as usize,
+                    applied_gain,
+                    target_gain,
+                );
+                applied_gain = target_gain;
 
                 if is_running() {
                     sender.send_header_with_payload(&(), &data).ok();
@@ -324,7 +388,9 @@ pub fn record_audio_blocking(
 
     if res.is_ok() {
         while matches!(*state.lock(), AudioRecordState::Recording) && is_running() {
-            thread::sleep(Duration::from_millis(500))
+            shared_gain.set(get_volume());
+
+            thread::sleep(VOLUME_POLL_INTERVAL)
         }
 
         if let AudioRecordState::Err(e) = &mut *state.lock() {
@@ -563,4 +629,58 @@ pub fn play_audio_loop(
     .ok();
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_bytes(samples: &[i16]) -> Vec<u8> {
+        samples.iter().flat_map(|s| s.to_ne_bytes()).collect()
+    }
+
+    fn to_samples(bytes: &[u8]) -> Vec<i16> {
+        bytes
+            .chunks_exact(2)
+            .map(|b| i16::from_ne_bytes([b[0], b[1]]))
+            .collect()
+    }
+
+    #[test]
+    fn unity_gain_is_untouched() {
+        let mut data = to_bytes(&[1000, -1000, i16::MAX, i16::MIN]);
+        apply_gain_s16(&mut data, 2, 1.0, 1.0);
+        assert_eq!(to_samples(&data), [1000, -1000, i16::MAX, i16::MIN]);
+    }
+
+    #[test]
+    fn constant_gain_scales_and_clips() {
+        let mut data = to_bytes(&[1000, -1000, 30000, -30000]);
+        apply_gain_s16(&mut data, 2, 0.5, 0.5);
+        assert_eq!(to_samples(&data), [500, -500, 15000, -15000]);
+
+        let mut data = to_bytes(&[1000, -1000, 30000, -30000]);
+        apply_gain_s16(&mut data, 2, 2.0, 2.0);
+        assert_eq!(to_samples(&data), [2000, -2000, i16::MAX, i16::MIN]);
+    }
+
+    #[test]
+    fn gain_change_is_ramped_per_frame() {
+        // 4 stereo frames, ramp from 0 to 1: frame gains are 0.25, 0.5, 0.75, 1.0
+        let mut data = to_bytes(&[1000; 8]);
+        apply_gain_s16(&mut data, 2, 0.0, 1.0);
+        assert_eq!(
+            to_samples(&data),
+            [250, 250, 500, 500, 750, 750, 1000, 1000]
+        );
+    }
+
+    #[test]
+    fn shared_gain_rejects_invalid_values() {
+        let gain = SharedGain::new(1.0);
+        gain.set(-1.0);
+        assert_eq!(gain.get(), 0.0);
+        gain.set(f32::NAN);
+        assert_eq!(gain.get(), 1.0);
+    }
 }

@@ -67,6 +67,18 @@ fn is_streaming(client_hostname: &str) -> bool {
         .is_some_and(|c| c.connection_state == ConnectionState::Streaming)
 }
 
+/// Gain of the game audio sent to the headset. Read live, so changes apply mid-stream.
+fn game_audio_volume() -> f32 {
+    let session_manager = SESSION_MANAGER.read();
+    let audio = &session_manager.settings().audio;
+
+    if audio.follow_steamvr_volume {
+        audio.headset_volume * crate::steamvr_volume()
+    } else {
+        audio.headset_volume
+    }
+}
+
 /// Align one center coordinate using the same rule for static and gaze-driven foveation.
 pub fn align_foveation_center_shift(center_shift: f32, edge_size: f32, edge_ratio: f32) -> f32 {
     if !center_shift.is_finite()
@@ -1029,6 +1041,7 @@ fn connection_pipeline(
                         &device,
                         2,
                         config.mute_when_streaming,
+                        game_audio_volume,
                     ) {
                         error!("Audio record error: {e:?}");
                     }
@@ -1130,6 +1143,7 @@ fn connection_pipeline(
                     audio_info,
                     &mut microphone_receiver,
                     mic,
+                    game_audio_volume,
                 );
             })
         } else {

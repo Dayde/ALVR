@@ -840,6 +840,21 @@ pub struct MicrophoneConfig {
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
 pub struct AudioConfig {
+    #[schema(strings(
+        display_name = "Headset volume",
+        help = "Master volume of the game audio sent to the headset. Applied on the streamer before encoding, so it works even when the headset is plugged into a device without its own volume control. Values above 1.0 amplify (and may clip)."
+    ))]
+    #[schema(flag = "real-time")]
+    #[schema(gui(slider(min = 0.0, max = 2.0, step = 0.01)))]
+    pub headset_volume: f32,
+
+    #[schema(strings(
+        display_name = "Follow SteamVR volume",
+        help = "Let the SteamVR volume slider control the headset volume, multiplied with the headset volume above. While on, the slider no longer changes the volume of the streamer's audio device."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub follow_steamvr_volume: bool,
+
     #[schema(strings(display_name = "Headset speaker"))]
     pub game_audio: Switch<GameAudioConfig>,
 
@@ -1919,6 +1934,8 @@ pub fn session_settings_default() -> SettingsDefault {
             },
         },
         audio: AudioConfigDefault {
+            headset_volume: 1.0,
+            follow_steamvr_volume: false,
             game_audio: SwitchDefault {
                 enabled: true,
                 content: GameAudioConfigDefault {

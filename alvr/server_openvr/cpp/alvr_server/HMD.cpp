@@ -72,6 +72,19 @@ bool Hmd::activate() {
 
     SetOpenvrProps((void*)this, this->device_id);
 
+    if (this->device_class == vr::TrackedDeviceClass_HMD
+        && Settings_Instance()->m_followSteamvrVolume) {
+        // SteamVR then sends its volume slider level to the driver instead of applying it to the
+        // OS audio device. ALVR applies it to the game audio it streams.
+        vr_properties->SetBoolProperty(
+            this->prop_container, vr::Prop_Audio_DriverManagesPlaybackVolumeControl_Bool, true
+        );
+        vr_properties->SetFloatProperty(
+            this->prop_container, vr::Prop_Audio_DriverPlaybackVolume_Float, 1.0f
+        );
+        SetSteamvrVolume(1.0f);
+    }
+
 #if !defined(_WIN32) && !defined(__APPLE__)
     // The property has no type suffix in the header, so the generated key
     // enum cannot name it and it is set here instead of the props path.
