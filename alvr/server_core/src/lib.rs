@@ -43,7 +43,7 @@ use std::{
     io::Write,
     sync::{
         Arc, LazyLock, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{self, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
@@ -161,6 +161,21 @@ pub fn notify_restart_driver() {
     } else {
         error!("Cannot restart SteamVR. No dashboard process found on local device.");
     }
+}
+
+static STEAMVR_VOLUME: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+
+pub fn set_steamvr_volume(level: f32) {
+    let level = if level.is_finite() {
+        level.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    STEAMVR_VOLUME.store(level.to_bits(), Ordering::Relaxed);
+}
+
+pub fn steamvr_volume() -> f32 {
+    f32::from_bits(STEAMVR_VOLUME.load(Ordering::Relaxed))
 }
 
 pub fn settings() -> Settings {

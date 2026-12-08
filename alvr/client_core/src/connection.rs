@@ -362,6 +362,7 @@ fn connection_pipeline(
                         &device,
                         1,
                         false,
+                        || 1.0,
                     ) {
                         Ok(()) => break,
                         Err(e) => {

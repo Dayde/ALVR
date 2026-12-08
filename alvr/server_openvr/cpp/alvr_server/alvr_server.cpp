@@ -142,6 +142,14 @@ public:
                 }
 
                 HapticsSend(id, haptics.fDurationSeconds, haptics.fFrequency, haptics.fAmplitude);
+            } else if (event.eventType == vr::VREvent_Audio_SetSpeakersVolume
+                       && Settings_Instance()->m_followSteamvrVolume && this->hmd) {
+                float level = event.data.audioVolumeControl.fVolumeLevel;
+                SetSteamvrVolume(level);
+                // The SteamVR slider shows the level reported by the driver
+                vr::VRProperties()->SetFloatProperty(
+                    this->hmd->prop_container, vr::Prop_Audio_DriverPlaybackVolume_Float, level
+                );
             }
 #ifdef __linux__
             else if (event.eventType == vr::VREvent_ChaperoneUniverseHasChanged
