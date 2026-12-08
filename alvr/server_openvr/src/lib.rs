@@ -223,6 +223,7 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         m_enableBodyTrackingFakeVive: body_tracking_vive_enabled,
         m_bodyTrackingHasLegs: body_tracking_has_legs,
         m_useSeparateHandTrackers: use_separate_hand_trackers,
+        m_followSteamvrVolume: settings.audio.follow_steamvr_volume,
     }
 }
 
@@ -556,6 +557,11 @@ pub unsafe extern "C" fn register_buttons(instance_ptr: *mut c_void, device_id: 
             error!("Cannot register unrecognized button ID {button_id}");
         }
     }
+}
+
+#[unsafe(export_name = "SetSteamvrVolume")]
+extern "C" fn set_steamvr_volume(level: f32) {
+    alvr_server_core::set_steamvr_volume(level);
 }
 
 #[unsafe(export_name = "HapticsSend")]

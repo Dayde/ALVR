@@ -169,6 +169,7 @@ struct Settings {
     bool m_enableBodyTrackingFakeVive = false;
     bool m_bodyTrackingHasLegs = false;
     bool m_useSeparateHandTrackers = false;
+    bool m_followSteamvrVolume = false;
 };
 
 extern "C" const unsigned char* FRAME_RENDER_VS_CSO_PTR;
@@ -208,6 +209,7 @@ extern "C" void
 VideoSend(unsigned long long targetTimestampNs, unsigned char* buf, int len, bool isIdr);
 extern "C" void
 HapticsSend(unsigned long long path, float duration_s, float frequency, float amplitude);
+extern "C" void SetSteamvrVolume(float level);
 extern "C" void ShutdownRuntime();
 extern "C" unsigned long long PathStringToHash(const char* path);
 extern "C" void ReportPresent(unsigned long long timestamp_ns, unsigned long long offset_ns);

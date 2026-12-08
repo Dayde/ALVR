@@ -1,3 +1,4 @@
+use crate::{SharedGain, VOLUME_POLL_INTERVAL, apply_gain_s16};
 use alvr_common::{ConnectionError, anyhow::Result, debug, error, parking_lot::Mutex};
 use alvr_session::AudioBufferingConfig;
 use alvr_sockets::{StreamReceiver, StreamSender};
@@ -79,11 +80,41 @@ struct Terminate;
 static MIC_STREAMING: AtomicBool = AtomicBool::new(false);
 
 pub fn audio_loop(
-    is_running: impl Fn() -> bool,
+    is_running: impl Fn() -> bool + Sync,
     sender: StreamSender<()>,
     speaker_info: Option<AudioInfo>,
     receiver: &mut StreamReceiver<()>,
     mic_info: Option<(AudioInfo, AudioBufferingConfig)>,
+    get_volume: impl Fn() -> f32 + Sync,
+) {
+    let speaker_gain = SharedGain::new(get_volume());
+
+    thread::scope(|s| {
+        s.spawn(|| {
+            while is_running() {
+                speaker_gain.set(get_volume());
+                sleep(VOLUME_POLL_INTERVAL);
+            }
+        });
+
+        audio_loop_inner(
+            &is_running,
+            sender,
+            speaker_info,
+            receiver,
+            mic_info,
+            speaker_gain.clone(),
+        );
+    });
+}
+
+fn audio_loop_inner(
+    is_running: &(impl Fn() -> bool + Sync),
+    sender: StreamSender<()>,
+    speaker_info: Option<AudioInfo>,
+    receiver: &mut StreamReceiver<()>,
+    mic_info: Option<(AudioInfo, AudioBufferingConfig)>,
+    speaker_gain: SharedGain,
 ) {
     let sample_queue = Arc::new(Mutex::new(VecDeque::new()));
     MIC_STREAMING.store(false, Ordering::Relaxed);
@@ -100,8 +131,14 @@ pub fn audio_loop(
         let mic_info = mic_info.as_ref().map(|(info, _)| *info);
 
         move || {
-            if let Err(e) = pw_main_loop(pw_receiver, sender, speaker_info, sample_queue, mic_info)
-            {
+            if let Err(e) = pw_main_loop(
+                pw_receiver,
+                sender,
+                speaker_info,
+                speaker_gain,
+                sample_queue,
+                mic_info,
+            ) {
                 error!("Unhandled pipewire audio device error, please report it on GitHub: {e}");
             }
             debug!("Pipewire audio loop exiting");
@@ -155,6 +192,7 @@ fn pw_main_loop(
     pw_receiver: Receiver<Terminate>,
     audio_sender: StreamSender<()>,
     speaker_info: Option<AudioInfo>,
+    speaker_gain: SharedGain,
     sample_queue: Arc<Mutex<VecDeque<f32>>>,
     mic_info: Option<AudioInfo>,
 ) -> Result<(), pipewire::Error> {
@@ -174,6 +212,7 @@ fn pw_main_loop(
         Some(create_speaker_stream(
             &pw_core,
             audio_sender,
+            speaker_gain,
             info.sample_rate,
             info.channel_count,
         )?)
@@ -216,9 +255,12 @@ fn audio_info_to_vec(audio_info: AudioInfoRaw) -> Vec<u8> {
 fn create_speaker_stream(
     pw_core: &CoreRc,
     mut sender: StreamSender<()>,
+    gain: SharedGain,
     sample_rate: u32,
     channel_count: u32,
 ) -> Result<(StreamRc, StreamListener<i16>), pipewire::Error> {
+    let mut applied_gain = gain.get();
+
     let stream = StreamRc::new(
         pw_core.clone(),
         "alvr-audio",
@@ -243,7 +285,13 @@ fn create_speaker_stream(
                 if let Some(data) = pw_buf.data() {
                     // Data is given as s16le in the correct layout by pipewire already,
                     // no need to do conversions
-                    sender.send_header_with_payload(&(), &data[0..size]).ok();
+                    let mut data = data[0..size.min(data.len())].to_vec();
+
+                    let target_gain = gain.get();
+                    apply_gain_s16(&mut data, channel_count as usize, applied_gain, target_gain);
+                    applied_gain = target_gain;
+
+                    sender.send_header_with_payload(&(), &data).ok();
                 }
             }
         })
