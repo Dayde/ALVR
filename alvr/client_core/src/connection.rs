@@ -389,6 +389,9 @@ fn connection_pipeline(
                         &device,
                         1,
                         false,
+                        // The microphone keeps its level: the headset volume
+                        // applies to game audio only.
+                        || 1.0,
                     ) {
                         Ok(()) => break,
                         Err(e) => {
