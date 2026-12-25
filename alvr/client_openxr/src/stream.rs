@@ -688,7 +688,6 @@ impl StreamContext {
             openxr_display_time = vsync_time;
         }
 
-        self.renderer.set_probe_target(timestamp.as_nanos() as u64);
         self.renderer.render(
             buffer_ptr,
             [
