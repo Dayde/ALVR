@@ -1,8 +1,6 @@
 #[cfg(target_os = "linux")]
 mod dmabuf;
 mod lobby;
-#[cfg(target_os = "linux")]
-mod probe;
 mod staging;
 mod stream;
 
