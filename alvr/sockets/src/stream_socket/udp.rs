@@ -20,6 +20,9 @@ pub const SHARD_PREFIX_SIZE: usize = mem::size_of::<u16>() // stream ID
     + mem::size_of::<u32>() // shards count
     + mem::size_of::<u32>(); // shards index
 
+// Maximum payload of an IPv4 UDP datagram, which also limits a send call split in datagrams
+const MAX_SEND_SIZE: usize = 65_507;
+
 fn socket_peek(socket: &mut Socket, buffer: &mut [u8]) -> ConResult<usize> {
     #[cfg(windows)]
     const FLAGS: c_int = 0x02 | 0x8000; // MSG_PEEK | MSG_PARTIAL
@@ -57,9 +60,37 @@ pub fn connect(socket: &UdpSocket, peer_ip: IpAddr, port: u16, timeout: Duration
     Ok(())
 }
 
+// Makes the system cut the data of each send call in datagrams of `datagram_size` bytes. Returns
+// false if it does not support this.
+#[cfg(windows)]
+fn enable_segmentation_offload(socket: &UdpSocket, datagram_size: usize) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{IPPROTO_UDP, UDP_SEND_MSG_SIZE, setsockopt};
+
+    let datagram_size = datagram_size as u32;
+    let result = unsafe {
+        setsockopt(
+            socket.as_raw_socket() as _,
+            IPPROTO_UDP,
+            UDP_SEND_MSG_SIZE,
+            ptr::from_ref(&datagram_size).cast(),
+            mem::size_of_val(&datagram_size) as _,
+        )
+    };
+
+    result == 0
+}
+
+#[cfg(not(windows))]
+fn enable_segmentation_offload(_: &UdpSocket, _: usize) -> bool {
+    false
+}
+
 pub struct MultiplexedUdpWriter {
     inner: UdpSocket,
     max_packet_size: usize,
+    datagrams_per_send: usize,
+    datagrams: Vec<u8>,
 }
 
 impl MultiplexedSocketWriter for MultiplexedUdpWriter {
@@ -68,25 +99,23 @@ impl MultiplexedSocketWriter for MultiplexedUdpWriter {
     }
 
     fn send(&mut self, stream_id: u16, packet_index: u32, buffer: &mut Vec<u8>) -> Result<()> {
-        let max_shard_size = self.max_packet_size - SHARD_PREFIX_SIZE;
-        let payload_size = buffer.len() - SHARD_PREFIX_SIZE;
-        // rounding up:
-        let shards_count = payload_size.div_ceil(max_shard_size);
+        let shards = buffer[SHARD_PREFIX_SIZE..].chunks(self.max_packet_size - SHARD_PREFIX_SIZE);
+        let shards_count = shards.len() as u32;
 
-        for shard_idx in 0..shards_count {
-            // this overlaps with the previous shard, this is intended behavior and allows to
-            // reduce allocations
-            let shard_start_position = shard_idx * max_shard_size;
-            let shard_size = usize::min(max_shard_size, payload_size - shard_start_position);
+        self.datagrams.clear();
+        for (shard_index, shard) in shards.enumerate() {
+            self.datagrams.extend(stream_id.to_le_bytes());
+            self.datagrams.extend(packet_index.to_le_bytes());
+            self.datagrams.extend(shards_count.to_le_bytes());
+            self.datagrams.extend((shard_index as u32).to_le_bytes());
+            self.datagrams.extend(shard);
+        }
 
-            let shard_view = &mut buffer[shard_start_position..][..SHARD_PREFIX_SIZE + shard_size];
-
-            shard_view[0..2].copy_from_slice(&stream_id.to_le_bytes());
-            shard_view[2..6].copy_from_slice(&packet_index.to_le_bytes());
-            shard_view[6..10].copy_from_slice(&(shards_count as u32).to_le_bytes());
-            shard_view[10..14].copy_from_slice(&(shard_idx as u32).to_le_bytes());
-
-            self.inner.send(shard_view)?;
+        for datagrams in self
+            .datagrams
+            .chunks(self.max_packet_size * self.datagrams_per_send)
+        {
+            self.inner.send(datagrams)?;
         }
 
         Ok(())
@@ -253,9 +282,16 @@ pub fn split_multiplexed(
     Box<dyn MultiplexedSocketWriter + Send>,
     Box<dyn MultiplexedSocketReader + Send>,
 )> {
+    let datagrams_per_send = if enable_segmentation_offload(&socket, max_packet_size) {
+        usize::max(MAX_SEND_SIZE / max_packet_size, 1)
+    } else {
+        1
+    };
     let writer = MultiplexedUdpWriter {
         inner: socket.try_clone()?,
         max_packet_size,
+        datagrams_per_send,
+        datagrams: vec![],
     };
 
     let reader = MultiplexedUdpReader {
