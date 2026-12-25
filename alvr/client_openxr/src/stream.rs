@@ -580,8 +580,8 @@ impl StreamContext {
         let decoder_wait_start = Instant::now();
         if let Some((_, source)) = &mut self.decoder {
             while frame_result.is_none() && Instant::now() < frame_poll_deadline {
-                frame_result = source.get_frame();
-                thread::sleep(Duration::from_micros(500));
+                frame_result = source
+                    .wait_frame(frame_poll_deadline.saturating_duration_since(Instant::now()));
             }
         }
         self.last_decoder_wait = decoder_wait_start.elapsed();
