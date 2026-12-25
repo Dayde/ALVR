@@ -93,8 +93,7 @@ pub struct StreamSender<H> {
 }
 
 impl<H> StreamSender<H> {
-    /// Shard and send a buffer with zero copies and zero allocations.
-    /// The prefix of each shard is written over the previously sent shard to avoid reallocations.
+    /// Shard and send a buffer.
     pub fn send(&mut self, mut buffer: Buffer<H>) -> Result<()> {
         self.inner
             .lock()
@@ -374,5 +373,46 @@ impl StreamSocket {
 
     pub fn recv(&mut self) -> ConResult {
         self.receive_socket.recv(&self.queues)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alvr_session::SocketBufferSize;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn udp_packet_larger_than_one_send_call() {
+        const TIMEOUT: Duration = Duration::from_millis(200);
+        const PACKET_SIZE: usize = 1400;
+        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let buffers = SocketBufferConfig {
+            send_size_bytes: SocketBufferSize::Maximum,
+            recv_size_bytes: SocketBufferSize::Maximum,
+        };
+        let sockets = [0, 0].map(|port| udp::bind(port, None, buffers).unwrap());
+        let ports = [0, 1].map(|index: usize| sockets[index].local_addr().unwrap().port());
+        udp::connect(&sockets[0], localhost, ports[1], TIMEOUT).unwrap();
+        udp::connect(&sockets[1], localhost, ports[0], TIMEOUT).unwrap();
+        let [sender_socket, mut receiver_socket] = sockets.map(|socket| {
+            let (send_socket, receive_socket) =
+                udp::split_multiplexed(socket, PACKET_SIZE).unwrap();
+
+            StreamSocket {
+                send_socket: Arc::new(Mutex::new(send_socket)),
+                receive_socket,
+                queues: HashMap::new(),
+            }
+        });
+        let mut sender = sender_socket.request_stream::<u32>(3);
+        let mut receiver = receiver_socket.subscribe_to_stream::<u32>(3, 1);
+        let payload = (0..150_000).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+
+        sender.send_header_with_payload(&42, &payload).unwrap();
+        while receiver_socket.recv().is_ok() {}
+
+        let data = receiver.recv(TIMEOUT).ok().unwrap();
+        assert_eq!(data.get().unwrap(), (42, &payload[..]));
     }
 }
