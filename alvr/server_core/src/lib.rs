@@ -332,13 +332,14 @@ impl ServerCoreContext {
         let max_prediction =
             Duration::from_millis(SESSION_MANAGER.read().settings().headset.max_prediction_ms);
 
-        if latency > max_prediction {
+        static WAS_CLAMPED: AtomicBool = AtomicBool::new(false);
+        let clamped = latency > max_prediction;
+        let was_clamped = WAS_CLAMPED.swap(clamped, Ordering::Relaxed);
+        if clamped && !was_clamped {
             warn!("Latency is too high. Clamping prediction");
-
-            max_prediction
-        } else {
-            latency
         }
+
+        Duration::min(latency, max_prediction)
     }
 
     pub fn get_tracker_pose_time_offset(&self) -> Duration {
