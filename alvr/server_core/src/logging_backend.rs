@@ -10,6 +10,17 @@ static CHANNEL_CAPACITY: usize = 256;
 pub static EVENTS_SENDER: LazyLock<broadcast::Sender<Event>> =
     LazyLock::new(|| broadcast::channel(CHANNEL_CAPACITY).0);
 
+fn timestamped_event(event_type: EventType) -> Event {
+    Event {
+        timestamp: Local::now().format("%H:%M:%S.%3f").to_string(),
+        event_type,
+    }
+}
+
+pub fn send_event_to_dashboard(event_type: EventType) {
+    EVENTS_SENDER.send(timestamped_event(event_type)).ok();
+}
+
 pub fn init_logging(session_log_path: Option<PathBuf>, crash_log_path: Option<PathBuf>) {
     let debug_groups_config = SESSION_MANAGER
         .read()
@@ -46,10 +57,7 @@ pub fn init_logging(session_log_path: Option<PathBuf>, crash_log_path: Option<Pa
                     content: message.to_string(),
                 })
             };
-            let event = Event {
-                timestamp: Local::now().format("%H:%M:%S.%3f").to_string(),
-                event_type,
-            };
+            let event = timestamped_event(event_type);
             out.finish(format_args!(
                 "{} [{}] {}",
                 event.timestamp,
