@@ -246,7 +246,7 @@ pub struct StreamSender<H> {
 }
 
 impl<H> StreamSender<H> {
-    /// Shard and send a buffer with zero copies and zero allocations.
+    /// Shard and send a buffer.
     /// The prefix of each shard is written over the previously sent shard to avoid reallocations.
     pub fn send(&mut self, mut buffer: Buffer<H>) -> Result<()> {
         self.inner
@@ -661,5 +661,66 @@ impl SocketConnection {
 
     pub fn into_pollers(self) -> (SocketPoller, Option<SocketPoller>) {
         (self.tcp_poller, self.maybe_udp_poller)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TIMEOUT: Duration = Duration::from_millis(200);
+    const STREAM_ID: u16 = 3;
+
+    fn tcp_pair() -> [TcpStream; 2] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (receiver, _) = listener.accept().unwrap();
+
+        [sender, receiver]
+    }
+
+    fn udp_pair() -> [UdpSocket; 2] {
+        let sockets = [(); 2].map(|()| UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+        sockets[0]
+            .connect(sockets[1].local_addr().unwrap())
+            .unwrap();
+        sockets[1]
+            .connect(sockets[0].local_addr().unwrap())
+            .unwrap();
+
+        sockets
+    }
+
+    #[test]
+    fn udp_packet_larger_than_one_send_call() {
+        let config = SocketConnectionConfig {
+            timeout: TIMEOUT,
+            buffer_config: SocketBufferConfig {
+                send_size_bytes: SocketBufferSize::Maximum,
+                recv_size_bytes: SocketBufferSize::Maximum,
+            },
+            max_packet_size: 1400,
+            dscp: None,
+        };
+        let [tcp_sender, tcp_receiver] = tcp_pair();
+        let [udp_sender, udp_receiver] = udp_pair();
+        let sender_connection = SocketConnection::new(tcp_sender, Some(udp_sender), &config)
+            .ok()
+            .unwrap();
+        let mut receiver_connection =
+            SocketConnection::new(tcp_receiver, Some(udp_receiver), &config)
+                .ok()
+                .unwrap();
+        let mut sender = sender_connection.request_stream::<u32>(STREAM_ID, SocketTransport::Udp);
+        let mut receiver =
+            receiver_connection.subscribe_to_stream::<u32>(STREAM_ID, SocketTransport::Udp, 1);
+        let mut udp_poller = receiver_connection.into_pollers().1.unwrap();
+        let payload = (0..150_000).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+
+        sender.send_header_with_payload(&42, &payload).unwrap();
+        while udp_poller.poll().is_ok() {}
+
+        let data = receiver.recv(TIMEOUT).ok().unwrap();
+        assert_eq!(data.get().unwrap(), (42, &payload[..]));
     }
 }

@@ -23,6 +23,8 @@ const PROBE_ANSWER_INTERVAL: Duration = Duration::from_millis(250);
 
 pub const SHARD_PREFIX_SIZE: usize = SHARD_COMMON_PREFIX_SIZE;
 
+const MAX_IPV4_UDP_PAYLOAD_SIZE: usize = 65_507;
+
 fn socket_peek(socket: &Socket, buffer: &mut [u8]) -> ConResult<usize> {
     #[cfg(windows)]
     const FLAGS: c_int = 0x02 | 0x8000; // MSG_PEEK | MSG_PARTIAL
@@ -91,9 +93,34 @@ pub fn answer_probes(socket: &UdpSocket, timeout: Duration) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn enable_segmentation_offload(socket: &Socket, datagram_size: usize) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{IPPROTO_UDP, UDP_SEND_MSG_SIZE, setsockopt};
+
+    let datagram_size = datagram_size as u32;
+    let result = unsafe {
+        setsockopt(
+            socket.as_raw_socket() as _,
+            IPPROTO_UDP,
+            UDP_SEND_MSG_SIZE,
+            ptr::from_ref(&datagram_size).cast(),
+            size_of_val(&datagram_size) as _,
+        )
+    };
+
+    result == 0
+}
+
+#[cfg(not(windows))]
+fn enable_segmentation_offload(_: &Socket, _: usize) -> bool {
+    false
+}
+
 pub struct MultiplexedUdpWriter {
     inner: Arc<Socket>,
     max_packet_size: usize,
+    max_send_size: usize,
 }
 
 impl MultiplexedSocketWriter for MultiplexedUdpWriter {
@@ -102,6 +129,8 @@ impl MultiplexedSocketWriter for MultiplexedUdpWriter {
     }
 
     fn send(&self, stream_id: u16, packet_index: u32, buffer: &mut Vec<u8>) -> Result<()> {
+        let mut datagrams = vec![];
+
         super::send_sharded(
             buffer,
             SHARD_PREFIX_SIZE,
@@ -109,11 +138,19 @@ impl MultiplexedSocketWriter for MultiplexedUdpWriter {
             stream_id,
             packet_index,
             |shard| {
-                self.inner.send(shard)?;
+                if datagrams.len() + shard.len() > self.max_send_size {
+                    self.inner.send(&datagrams)?;
+                    datagrams.clear();
+                }
+                datagrams.extend_from_slice(shard);
 
                 Ok(())
             },
-        )
+        )?;
+
+        self.inner.send(&datagrams)?;
+
+        Ok(())
     }
 }
 
@@ -278,9 +315,16 @@ pub fn split_multiplexed(
     let socket = Arc::new(Socket::from(socket));
     crate::configure_socket(&socket, config)?;
 
+    let datagrams_per_send = if enable_segmentation_offload(&socket, config.max_packet_size) {
+        usize::max(MAX_IPV4_UDP_PAYLOAD_SIZE / config.max_packet_size, 1)
+    } else {
+        1
+    };
+
     let writer = MultiplexedUdpWriter {
         inner: Arc::clone(&socket),
         max_packet_size: config.max_packet_size,
+        max_send_size: datagrams_per_send * config.max_packet_size,
     };
 
     let reader = MultiplexedUdpReader {
