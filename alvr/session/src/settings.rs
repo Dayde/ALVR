@@ -724,6 +724,16 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
     #[schema(flag = "real-time")]
     pub enforce_server_frame_pacing: bool,
 
+    #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
+    #[schema(strings(
+        display_name = "Frame phase lock",
+        help = r"This works only on Windows, with frame pacing enforced. Moves the vsync of the streamer so that frames are decoded this long before the vsync of the headset.
+Lower values reduce the latency, until frames start to miss their vsync. The best value depends on the headset runtime and must be shorter than its frame interval plus the time it needs to compose a frame."
+    ))]
+    #[schema(gui(slider(min = 5.0, max = 25.0, step = 0.1)), suffix = "ms")]
+    #[schema(flag = "real-time")]
+    pub frame_phase_lock: Switch<f32>,
+
     #[schema(flag = "steamvr-restart")]
     pub encoder_config: EncoderConfig,
 
@@ -1732,6 +1742,10 @@ pub fn session_settings_default() -> SettingsDefault {
             max_buffering_frames: 2.0,
             buffering_history_weight: 0.90,
             enforce_server_frame_pacing: true,
+            frame_phase_lock: SwitchDefault {
+                enabled: false,
+                content: 15.4,
+            },
             bitrate: BitrateConfigDefault {
                 gui_collapsed: false,
                 mode: BitrateModeDefault {

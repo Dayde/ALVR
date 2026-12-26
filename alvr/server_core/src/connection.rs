@@ -1176,10 +1176,19 @@ fn connection_pipeline(
                     return;
                 };
 
+                let phase_lock_target = SESSION_MANAGER
+                    .read()
+                    .settings()
+                    .video
+                    .frame_phase_lock
+                    .as_option()
+                    .map(|ms| Duration::from_secs_f32(ms / 1000.0));
+
                 if let Some(stats) = &mut *ctx.statistics_manager.write() {
                     let timestamp = client_stats.target_timestamp;
                     let decoder_latency = client_stats.video_decode;
-                    let (network_latency, game_latency) = stats.report_statistics(client_stats);
+                    let (network_latency, game_latency) =
+                        stats.report_statistics(client_stats, phase_lock_target);
 
                     ctx.events_sender
                         .send(ServerCoreEvent::GameRenderLatencyFeedback(game_latency))

@@ -1,4 +1,5 @@
 use crate::logging_backend::send_event_to_dashboard;
+use crate::phase_lock::PhaseLock;
 use alvr_common::{HEAD_ID, SlidingWindowAverage};
 use alvr_events::{BitrateDirectives, EventType, GraphStatistics, StatisticsSummary};
 use alvr_packets::ClientStatistics;
@@ -56,6 +57,7 @@ pub struct StatisticsManager {
     motion_to_photon_latency_average: SlidingWindowAverage<Duration>,
     last_vsync_time: Instant,
     frame_interval: Duration,
+    phase_lock: PhaseLock,
     last_throughput_directives: BitrateDirectives,
 }
 
@@ -86,6 +88,7 @@ impl StatisticsManager {
             ),
             last_vsync_time: Instant::now(),
             frame_interval: nominal_server_frame_interval,
+            phase_lock: PhaseLock::default(),
             last_throughput_directives: BitrateDirectives::default(),
         }
     }
@@ -175,9 +178,17 @@ impl StatisticsManager {
 
     // Called every frame. Some statistics are reported once every frame
     // Returns (network latency, game time latency)
-    pub fn report_statistics(&mut self, client_stats: ClientStatistics) -> (Duration, Duration) {
+    pub fn report_statistics(
+        &mut self,
+        client_stats: ClientStatistics,
+        phase_lock_target: Option<Duration>,
+    ) -> (Duration, Duration) {
         self.motion_to_photon_latency_average
             .submit_sample(client_stats.total_pipeline_latency);
+        self.update_vsync_phase(
+            client_stats.video_decoder_queue + client_stats.rendering + client_stats.vsync_queue,
+            phase_lock_target,
+        );
 
         if let Some(frame) = self
             .history_buffer
@@ -295,6 +306,23 @@ impl StatisticsManager {
     pub fn tracker_pose_time_offset(&self) -> Duration {
         // This is the opposite of the client's StatisticsManager::tracker_prediction_offset().
         self.steamvr_pipeline_latency
+    }
+
+    fn update_vsync_phase(&mut self, slack: Duration, target: Option<Duration>) {
+        let Some(target) = target else {
+            self.phase_lock = PhaseLock::default();
+            return;
+        };
+
+        let step_s = self
+            .phase_lock
+            .submit_sample(slack, target, self.frame_interval);
+        let step = Duration::from_secs_f32(step_s.abs());
+        if step_s >= 0.0 {
+            self.last_vsync_time += step;
+        } else if let Some(time) = self.last_vsync_time.checked_sub(step) {
+            self.last_vsync_time = time;
+        }
     }
 
     // NB: this call is non-blocking, waiting should be done externally
