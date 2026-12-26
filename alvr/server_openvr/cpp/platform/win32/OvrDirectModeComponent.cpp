@@ -254,7 +254,10 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         }
     }
 
-    CopyTexture(layerCount);
+    const bool streaming = m_streaming;
+    if (streaming) {
+        CopyTexture(layerCount);
+    }
 
     if (useMutex) {
         if (pKeyedMutex) {
@@ -265,7 +268,7 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
 
     ReportComposed(m_targetTimestampNs, 0);
 
-    if (m_pEncoder) {
+    if (m_pEncoder && streaming) {
         m_pEncoder->NewFrameReady();
     }
 
