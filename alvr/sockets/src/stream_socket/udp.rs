@@ -20,6 +20,11 @@ pub const SHARD_PREFIX_SIZE: usize = mem::size_of::<u16>() // stream ID
 // Maximum payload of an IPv4 UDP datagram, which also limits a send call split in datagrams
 const MAX_SEND_SIZE: usize = 65_507;
 
+// Some Wi-Fi links hold the last datagrams of a burst until more traffic comes. These are held in
+// place of the end of a video frame, and the receiver drops them: they have no full shard prefix.
+const TRAILING_DATAGRAMS: usize = 4;
+const TRAILING_DATAGRAM: [u8; 1] = [0];
+
 // Create tokio socket, convert to socket2, apply settings, convert back to tokio. This is done to
 // let tokio set all the internal parameters it needs from the start.
 pub fn bind(
@@ -98,6 +103,12 @@ impl MultiplexedSocketWriter for MultiplexedUdpWriter {
             .chunks(self.max_packet_size * self.datagrams_per_send)
         {
             self.inner.send(datagrams)?;
+        }
+
+        if stream_id == alvr_packets::VIDEO {
+            for _ in 0..TRAILING_DATAGRAMS {
+                self.inner.send(&TRAILING_DATAGRAM).ok();
+            }
         }
 
         Ok(())
