@@ -119,6 +119,33 @@ impl HandshakeConnection {
     }
 
     pub fn recv<R: DeserializeOwned>(&mut self, timeout: Duration) -> ConResult<R> {
+        self.inner.set_read_timeout(Some(timeout)).to_con()?;
+
         framed_recv(&mut self.inner, &mut vec![], &mut None, timeout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{net::Ipv4Addr, thread};
+
+    #[test]
+    fn recv_waits_longer_than_connection_timeout() {
+        const CONNECTION_TIMEOUT: Duration = Duration::from_millis(100);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut receiver, _) =
+            HandshakeConnection::connect_to(CONNECTION_TIMEOUT, PeerType::Server(&listener))
+                .ok()
+                .unwrap();
+        thread::spawn(move || {
+            thread::sleep(CONNECTION_TIMEOUT * 3);
+            framed_send(&mut sender, &mut vec![], &42_u32).unwrap();
+        });
+
+        let packet = receiver.recv::<u32>(Duration::from_secs(2));
+
+        assert!(matches!(packet, Ok(42)));
     }
 }
