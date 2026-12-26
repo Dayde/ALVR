@@ -43,6 +43,17 @@ pub struct StreamViewParams {
     pub output_view_params: ViewParams,
 }
 
+#[cfg(target_os = "linux")]
+impl StreamViewParams {
+    fn is_identity(&self) -> bool {
+        let (input, output) = (&self.input_view_params, &self.output_view_params);
+
+        input.fov == output.fov
+            && input.pose.position == output.pose.position
+            && input.pose.orientation == output.pose.orientation
+    }
+}
+
 #[derive(Debug)]
 struct ViewObjects {
     bind_group: BindGroup,
@@ -52,6 +63,10 @@ struct ViewObjects {
 pub struct StreamRenderer {
     context: Rc<GraphicsContext>,
     staging_renderer: StagingRenderer,
+    #[cfg(target_os = "linux")]
+    direct_renderer: Option<super::staging::DirectRenderer>,
+    #[cfg(target_os = "linux")]
+    last_frame_direct: Cell<bool>,
     pipeline: RenderPipeline,
     views_objects: [ViewObjects; 2],
     foveated_encoding: Option<AlvrFoveatedEncodingParams>,
@@ -149,6 +164,20 @@ impl StreamRenderer {
         if foveated_encoding.is_none() {
             debug_assert_eq!(staging_resolution, base_view_resolution);
         }
+
+        #[cfg(target_os = "linux")]
+        let direct_renderer = (foveated_encoding.is_none()
+            && upscaling.is_none()
+            && encoding_gamma == 1.0
+            && staging_resolution == target_view_resolution)
+            .then(|| {
+                super::staging::DirectRenderer::new(
+                    Rc::clone(&context),
+                    &swapchain_textures,
+                    target_view_resolution,
+                    enable_srgb_correction,
+                )
+            });
 
         if let Some(upscaling) = upscaling {
             constants.extend([
@@ -277,6 +306,10 @@ impl StreamRenderer {
         Self {
             context,
             staging_renderer,
+            #[cfg(target_os = "linux")]
+            direct_renderer,
+            #[cfg(target_os = "linux")]
+            last_frame_direct: Cell::new(false),
             pipeline,
             views_objects: view_objects.try_into().unwrap(),
             foveated_encoding,
@@ -296,6 +329,28 @@ impl StreamRenderer {
         passthrough: Option<&PassthroughMode>,
         foveation_center_shifts: Option<[Vec2; 2]>,
     ) {
+        #[cfg(target_os = "linux")]
+        if let Some(direct_renderer) = &self.direct_renderer {
+            // A repeated frame is only complete on the path that drew it the first time
+            let direct = if hardware_buffer.is_null() {
+                self.last_frame_direct.get()
+            } else {
+                passthrough.is_none() && view_params.iter().all(StreamViewParams::is_identity)
+            };
+            self.last_frame_direct.set(direct);
+
+            if direct
+                && direct_renderer.render(
+                    hardware_buffer,
+                    view_params
+                        .each_ref()
+                        .map(|params| params.swapchain_index as usize),
+                )
+            {
+                return;
+            }
+        }
+
         // if hardware_buffer is available copy stream to staging texture
         if !hardware_buffer.is_null() {
             self.staging_renderer.render(hardware_buffer);
@@ -577,4 +632,128 @@ pub fn compute_target_view_resolution(
         target_resolution *= upscaling.upscale_factor;
     }
     target_resolution.as_uvec2()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::staging::tests::{FRAME_WIDTH, VIEW_SIZE, read_view, shared_memory_frame};
+    use glow::{self as gl, HasContext};
+    use std::ptr;
+
+    // EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 cargo test -p alvr_graphics -- --ignored
+    #[test]
+    #[ignore = "needs EGL"]
+    fn linux_direct_rendering_matches_staging() {
+        let context = Rc::new(GraphicsContext::new_gl());
+        context.make_current();
+        let gl = &context.gl_context;
+
+        let swapchains = [(); 2].map(|_| {
+            [(); 3]
+                .map(|_| unsafe {
+                    let texture = gl.create_texture().unwrap();
+                    gl.bind_texture(gl::TEXTURE_2D, Some(texture));
+                    gl.tex_storage_2d(gl::TEXTURE_2D, 1, gl::SRGB8_ALPHA8, VIEW_SIZE, VIEW_SIZE);
+                    texture.0.get()
+                })
+                .to_vec()
+        });
+        let read = |view: usize, image: usize| unsafe {
+            context.make_current();
+            let framebuffer = gl.create_framebuffer().unwrap();
+            gl.bind_framebuffer(gl::READ_FRAMEBUFFER, Some(framebuffer));
+            gl.framebuffer_texture_2d(
+                gl::READ_FRAMEBUFFER,
+                gl::COLOR_ATTACHMENT0,
+                gl::TEXTURE_2D,
+                Some(gl::NativeTexture(
+                    std::num::NonZeroU32::new(swapchains[view][image]).unwrap(),
+                )),
+                0,
+            );
+            let pixels = read_view(gl, framebuffer);
+            gl.delete_framebuffer(framebuffer);
+
+            pixels
+        };
+
+        let mut luma = vec![];
+        for y in 0..VIEW_SIZE {
+            for x in 0..FRAME_WIDTH {
+                luma.push((16 + x * 150 / FRAME_WIDTH + y * 69 / VIEW_SIZE) as u8);
+            }
+        }
+        let mut chroma = vec![];
+        for y in 0..VIEW_SIZE / 2 {
+            for x in 0..FRAME_WIDTH / 2 {
+                chroma.push((108 + x * 40 / (FRAME_WIDTH / 2)) as u8);
+                chroma.push((148 - y * 40 / (VIEW_SIZE / 2)) as u8);
+            }
+        }
+        let (_file, mut frame) = shared_memory_frame(&luma, &chroma);
+
+        let renderer = StreamRenderer::new(
+            Rc::clone(&context),
+            UVec2::splat(VIEW_SIZE as u32),
+            UVec2::splat(VIEW_SIZE as u32),
+            swapchains.clone(),
+            gl::SRGB8_ALPHA8,
+            None,
+            true,
+            false,
+            1.0,
+            None,
+        );
+        assert!(renderer.direct_renderer.is_some());
+
+        let view_params = ViewParams {
+            pose: alvr_common::Pose::IDENTITY,
+            fov: alvr_common::Fov {
+                left: -0.9,
+                right: 0.7,
+                up: 0.8,
+                down: -0.8,
+            },
+        };
+        let views = |image| {
+            [(); 2].map(|_| StreamViewParams {
+                swapchain_index: image,
+                input_view_params: view_params,
+                output_view_params: view_params,
+            })
+        };
+        let frame_ptr = ptr::from_mut(&mut frame).cast();
+        let opaque_through_stream_pass = PassthroughMode::Blend {
+            premultiplied_alpha: true,
+            threshold: 0.0,
+        };
+        // wgpu clears the staging textures the first time it uses them
+        for _ in 0..2 {
+            renderer.render(frame_ptr, views(0), Some(&opaque_through_stream_pass), None);
+        }
+        renderer.render(frame_ptr, views(1), None, None);
+        renderer.render(ptr::null_mut(), views(2), None, None);
+
+        for view in 0..2 {
+            let staged = read(view, 0);
+            let green = staged.iter().skip(1).step_by(4);
+            assert!(green.clone().max().unwrap() - green.min().unwrap() > 100);
+
+            for image in [1, 2] {
+                let direct = read(view, image);
+                let max_difference = staged
+                    .iter()
+                    .zip(&direct)
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap();
+                eprintln!("view {view} image {image}: max difference {max_difference}");
+                assert!(
+                    max_difference <= 3,
+                    "view {view} image {image}: {max_difference}"
+                );
+            }
+        }
+    }
 }
