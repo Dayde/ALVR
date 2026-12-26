@@ -6,6 +6,7 @@ use glow::{self as gl, HasContext};
 #[cfg(target_os = "linux")]
 use std::{
     cell::Cell,
+    num::NonZeroU32,
     time::{Duration, Instant},
 };
 use std::{ffi::c_void, rc::Rc};
@@ -130,6 +131,163 @@ impl YuvInput {
             ck!(gl.uniform_matrix_3_f32_slice(Some(&self.yuv_matrix_uloc), false, &matrix));
             ck!(gl.uniform_3_f32_slice(Some(&self.yuv_offset_uloc), &offset));
             ck!(gl.uniform_2_f32_slice(Some(&self.chroma_offset_uloc), &chroma_offset));
+        }
+    }
+}
+
+// Only valid when the stream pass would copy the staging textures one to one
+#[cfg(target_os = "linux")]
+pub struct DirectRenderer {
+    context: Rc<GraphicsContext>,
+    program: gl::Program,
+    view_idx_uloc: gl::UniformLocation,
+    yuv_input: YuvInput,
+    framebuffers: [Vec<gl::Framebuffer>; 2],
+    viewport_size: IVec2,
+    has_frame: Cell<bool>,
+}
+
+#[cfg(target_os = "linux")]
+impl DirectRenderer {
+    pub fn new(
+        context: Rc<GraphicsContext>,
+        swapchain_textures: &[Vec<u32>; 2],
+        view_resolution: UVec2,
+        enable_srgb_correction: bool,
+    ) -> Self {
+        let gl = &context.gl_context;
+        context.make_current();
+
+        // After the first line, which must stay #version
+        let [vertex_source, fragment_source] = [
+            include_str!("../resources/staging_vertex.glsl"),
+            FRAGMENT_SHADER_SOURCE,
+        ]
+        .map(|source| source.replacen('\n', "\n#define DIRECT_OUTPUT\n", 1));
+        let program = create_program(gl, &vertex_source, &fragment_source);
+
+        unsafe {
+            ck!(gl.use_program(Some(program)));
+            let srgb_uloc = ck!(gl.get_uniform_location(program, "srgb_correction"));
+            ck!(gl.uniform_1_i32(srgb_uloc.as_ref(), enable_srgb_correction as i32));
+            ck!(gl.use_program(None));
+
+            let framebuffers = [0, 1].map(|view_idx: usize| {
+                swapchain_textures[view_idx]
+                    .iter()
+                    .map(|texture| {
+                        let texture = gl::NativeTexture(NonZeroU32::new(*texture).unwrap());
+                        let framebuffer = ck!(gl.create_framebuffer().unwrap());
+                        ck!(gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(framebuffer)));
+                        ck!(gl.framebuffer_texture_2d(
+                            gl::DRAW_FRAMEBUFFER,
+                            gl::COLOR_ATTACHMENT0,
+                            gl::TEXTURE_2D,
+                            Some(texture),
+                            0,
+                        ));
+
+                        framebuffer
+                    })
+                    .collect()
+            });
+            ck!(gl.bind_framebuffer(gl::FRAMEBUFFER, None));
+
+            let view_idx_uloc = ck!(gl.get_uniform_location(program, "view_idx")).unwrap();
+
+            Self {
+                yuv_input: YuvInput::new(gl, program),
+                context,
+                program,
+                view_idx_uloc,
+                framebuffers,
+                viewport_size: view_resolution.as_ivec2(),
+                has_frame: Cell::new(false),
+            }
+        }
+    }
+
+    /// Returns false if nothing was drawn. A null `frame` draws the last one again, which the
+    /// decoder keeps until the next frame. Any other must point to a valid DmabufFrame.
+    pub fn render(&self, frame: *mut c_void, swapchain_indices: [usize; 2]) -> bool {
+        self.context.make_current();
+
+        if frame.is_null() {
+            if self.has_frame.get() {
+                self.draw_views(swapchain_indices);
+            }
+            return self.has_frame.get();
+        }
+
+        let result = unsafe {
+            self.context.render_dmabuf_using_textures(
+                frame.cast(),
+                self.yuv_input.plane_textures,
+                |frame| {
+                    self.yuv_input.set_frame_uniforms(
+                        &self.context.gl_context,
+                        self.program,
+                        frame,
+                    );
+                    self.draw_views(swapchain_indices);
+                },
+            )
+        };
+        self.has_frame.set(result.is_ok());
+
+        result.is_ok()
+    }
+
+    fn draw_views(&self, swapchain_indices: [usize; 2]) {
+        let gl = &self.context.gl_context;
+
+        unsafe {
+            for (unit, texture) in self.yuv_input.plane_textures.into_iter().enumerate() {
+                ck!(gl.active_texture(gl::TEXTURE0 + unit as u32));
+                ck!(gl.bind_texture(gl::TEXTURE_2D, Some(texture)));
+                ck!(gl.bind_sampler(unit as u32, None));
+            }
+            ck!(gl.active_texture(gl::TEXTURE0));
+
+            ck!(gl.use_program(Some(self.program)));
+            ck!(gl.viewport(0, 0, self.viewport_size.x, self.viewport_size.y));
+            // The lobby or the runtime may have left any of these on
+            for capability in [
+                gl::SCISSOR_TEST,
+                gl::STENCIL_TEST,
+                gl::DEPTH_TEST,
+                gl::CULL_FACE,
+                gl::BLEND,
+            ] {
+                ck!(gl.disable(capability));
+            }
+            ck!(gl.color_mask(true, true, true, true));
+
+            for (view_idx, swapchain_idx) in swapchain_indices.into_iter().enumerate() {
+                let framebuffer = self.framebuffers[view_idx][swapchain_idx];
+                ck!(gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(framebuffer)));
+                ck!(gl.uniform_1_i32(Some(&self.view_idx_uloc), view_idx as i32));
+                ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
+            }
+            ck!(gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, None));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DirectRenderer {
+    fn drop(&mut self) {
+        let gl = &self.context.gl_context;
+        self.context.make_current();
+
+        unsafe {
+            ck!(gl.delete_program(self.program));
+            for texture in self.yuv_input.plane_textures {
+                ck!(gl.delete_texture(texture));
+            }
+            for framebuffer in self.framebuffers.iter().flatten() {
+                ck!(gl.delete_framebuffer(*framebuffer));
+            }
         }
     }
 }
@@ -310,7 +468,7 @@ impl Drop for StagingRenderer {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         ChromaLocation, DRM_FORMAT_GR88, DRM_FORMAT_R8, DmabufFrame, DmabufImage, DmabufPlane,
@@ -318,8 +476,8 @@ mod tests {
     };
     use std::{fs::File, io::Write, os::fd::AsRawFd, path::Path, ptr};
 
-    const VIEW_SIZE: i32 = 4;
-    const FRAME_WIDTH: i32 = 2 * VIEW_SIZE;
+    pub(crate) const VIEW_SIZE: i32 = 4;
+    pub(crate) const FRAME_WIDTH: i32 = 2 * VIEW_SIZE;
     // Limited range BT.709 red
     const RED_LUMA: u8 = 63;
     const RED_CHROMA: [u8; 2] = [102, 240];
@@ -360,7 +518,7 @@ mod tests {
 
     // A linear NV12 frame stored in a shared memory file, like a decoder dma-buf. The file must
     // outlive the frame.
-    fn shared_memory_frame(luma: &[u8], chroma: &[u8]) -> (File, DmabufFrame) {
+    pub(crate) fn shared_memory_frame(luma: &[u8], chroma: &[u8]) -> (File, DmabufFrame) {
         let mut file = create_shared_memory_file();
         file.write_all(luma).unwrap();
         file.write_all(chroma).unwrap();
@@ -386,7 +544,7 @@ mod tests {
     }
 
     // RGBA rows of a view, from the bottom
-    fn read_view(gl: &gl::Context, framebuffer: gl::Framebuffer) -> Vec<u8> {
+    pub(crate) fn read_view(gl: &gl::Context, framebuffer: gl::Framebuffer) -> Vec<u8> {
         let mut pixels = vec![0_u8; (VIEW_SIZE * VIEW_SIZE * 4) as usize];
         unsafe {
             gl.bind_framebuffer(gl::READ_FRAMEBUFFER, Some(framebuffer));
@@ -551,7 +709,11 @@ mod tests {
     }
 
     fn create_shared_memory_file() -> File {
-        let path = Path::new("/dev/shm").join(format!("alvr_dmabuf_test_{}", std::process::id()));
+        let path = Path::new("/dev/shm").join(format!(
+            "alvr_dmabuf_test_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         let file = File::options()
             .read(true)
             .write(true)
