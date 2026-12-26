@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include "CEncoder.h"
 #include "alvr_server/PoseHistory.h"
 #include "alvr_server/Utils.h"
@@ -15,6 +16,7 @@ public:
     );
 
     void SetEncoder(std::shared_ptr<CEncoder> pEncoder);
+    void SetStreaming(bool streaming) { m_streaming = streaming; }
 
     /** Specific to Oculus compositor support, textures supplied must be created using this method.
      */
@@ -53,6 +55,7 @@ public:
 private:
     std::shared_ptr<CD3DRender> m_pD3DRender;
     std::shared_ptr<CEncoder> m_pEncoder;
+    std::atomic<bool> m_streaming = false;
     std::shared_ptr<PoseHistory> m_poseHistory;
 
     // Resource for each process
