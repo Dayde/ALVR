@@ -240,6 +240,15 @@ void Hmd::StartStreaming() {
 
     m_poseHistory->Clear();
 
+#ifdef _WIN32
+    if (m_encoder) {
+        m_encoder->InsertIDR();
+    }
+    if (m_directModeComponent) {
+        m_directModeComponent->SetStreaming(true);
+    }
+#endif
+
     if (m_streamComponentsInitialized) {
         return;
     }
@@ -279,6 +288,12 @@ void Hmd::StopStreaming() {
     Debug("Hmd::StopStreaming");
 
     vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, false, 0.0);
+
+#ifdef _WIN32
+    if (m_directModeComponent) {
+        m_directModeComponent->SetStreaming(false);
+    }
+#endif
 }
 
 void Hmd::SetViewParams(const FfiViewParams params[2]) {
