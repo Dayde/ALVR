@@ -253,6 +253,7 @@ pub fn compute_restart_settings_hash(
     nvenc.rc_max_bitrate.hash(&mut h);
     nvenc.rc_average_bitrate.hash(&mut h);
     nvenc.enable_weighted_prediction.hash(&mut h);
+    nvenc.encode_views_separately.hash(&mut h);
     // Foveated encoding
     enable_foveated_encoding.hash(&mut h);
     foveation_eye_tracking.hash(&mut h);

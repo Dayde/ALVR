@@ -9,7 +9,7 @@ VideoEncoderNVENC::VideoEncoderNVENC(std::shared_ptr<CD3DRender> pD3DRender, int
     : m_pD3DRender(pD3DRender)
     , m_codec(Settings_Instance()->m_codec)
     , m_refreshRate(Settings_Instance()->m_refreshRate)
-    , m_renderWidth(width)
+    , m_encoderWidth(width)
     , m_renderHeight(height)
     , m_bitrateInMBits(30) { }
 
@@ -28,36 +28,44 @@ void VideoEncoderNVENC::Initialize() {
                                                   : NV_ENC_BUFFER_FORMAT_ABGR10;
     }
 
+    size_t encoderCount = Settings_Instance()->m_nvencEncodeViewsSeparately ? 2 : 1;
+    m_encoderWidth /= (int)encoderCount;
+
     Debug(
-        "Initializing CNvEncoder. Width=%d Height=%d Format=%d\n",
-        m_renderWidth,
+        "Initializing CNvEncoder. Count=%d Width=%d Height=%d Format=%d\n",
+        (int)encoderCount,
+        m_encoderWidth,
         m_renderHeight,
         format
     );
 
     try {
-        m_NvNecoder = std::make_shared<NvEncoderD3D11>(
-            m_pD3DRender->GetDevice(), m_renderWidth, m_renderHeight, format, 0
-        );
+        for (size_t i = 0; i < encoderCount; i++) {
+            m_encoders.push_back(std::make_shared<NvEncoderD3D11>(
+                m_pD3DRender->GetDevice(), m_encoderWidth, m_renderHeight, format, 0
+            ));
+        }
     } catch (NVENCException e) {
         throw MakeException(
             "NvEnc NvEncoderD3D11 failed. Code=%d %hs\n", e.getErrorCode(), e.what()
         );
     }
 
-    NV_ENC_INITIALIZE_PARAMS initializeParams = { NV_ENC_INITIALIZE_PARAMS_VER };
-    NV_ENC_CONFIG encodeConfig = { NV_ENC_CONFIG_VER };
-    initializeParams.encodeConfig = &encodeConfig;
-
-    FillEncodeConfig(
-        initializeParams,
-        m_refreshRate,
-        m_renderWidth,
-        m_renderHeight,
-        m_bitrateInMBits * 1'000'000L
-    );
     try {
-        m_NvNecoder->CreateEncoder(&initializeParams);
+        for (auto& encoder : m_encoders) {
+            NV_ENC_INITIALIZE_PARAMS initializeParams = { NV_ENC_INITIALIZE_PARAMS_VER };
+            NV_ENC_CONFIG encodeConfig = { NV_ENC_CONFIG_VER };
+            initializeParams.encodeConfig = &encodeConfig;
+            FillEncodeConfig(
+                *encoder,
+                initializeParams,
+                m_refreshRate,
+                m_encoderWidth,
+                m_renderHeight,
+                m_bitrateInMBits * 1'000'000L
+            );
+            encoder->CreateEncoder(&initializeParams);
+        }
     } catch (NVENCException e) {
         if (e.getErrorCode() == NV_ENC_ERR_INVALID_PARAM) {
             throw MakeException(
@@ -71,19 +79,18 @@ void VideoEncoderNVENC::Initialize() {
 }
 
 void VideoEncoderNVENC::Shutdown() {
-    std::vector<std::vector<uint8_t>> vPacket;
-    if (m_NvNecoder)
-        m_NvNecoder->EndEncode(vPacket);
+    for (auto& encoder : m_encoders) {
+        std::vector<std::vector<uint8_t>> vPacket;
+        encoder->EndEncode(vPacket);
 
-    for (std::vector<uint8_t>& packet : vPacket) {
-        if (fpOut) {
-            fpOut.write(reinterpret_cast<char*>(packet.data()), packet.size());
+        for (std::vector<uint8_t>& packet : vPacket) {
+            if (fpOut) {
+                fpOut.write(reinterpret_cast<char*>(packet.data()), packet.size());
+            }
         }
+        encoder->DestroyEncoder();
     }
-    if (m_NvNecoder) {
-        m_NvNecoder->DestroyEncoder();
-        m_NvNecoder.reset();
-    }
+    m_encoders.clear();
 
     Debug("CNvEncoder::Shutdown\n");
 
@@ -98,35 +105,58 @@ void VideoEncoderNVENC::Transmit(
     auto params = GetDynamicEncoderParams();
     if (params.updated) {
         m_bitrateInMBits = params.bitrate_bps / 1'000'000;
-        NV_ENC_INITIALIZE_PARAMS initializeParams = { NV_ENC_INITIALIZE_PARAMS_VER };
-        NV_ENC_CONFIG encodeConfig = { NV_ENC_CONFIG_VER };
-        initializeParams.encodeConfig = &encodeConfig;
-        FillEncodeConfig(
-            initializeParams,
-            params.framerate,
-            m_renderWidth,
-            m_renderHeight,
-            m_bitrateInMBits * 1'000'000L
-        );
-        NV_ENC_RECONFIGURE_PARAMS reconfigureParams = { NV_ENC_RECONFIGURE_PARAMS_VER };
-        reconfigureParams.reInitEncodeParams = initializeParams;
-        m_NvNecoder->Reconfigure(&reconfigureParams);
+        for (auto& encoder : m_encoders) {
+            NV_ENC_INITIALIZE_PARAMS initializeParams = { NV_ENC_INITIALIZE_PARAMS_VER };
+            NV_ENC_CONFIG encodeConfig = { NV_ENC_CONFIG_VER };
+            initializeParams.encodeConfig = &encodeConfig;
+            FillEncodeConfig(
+                *encoder,
+                initializeParams,
+                params.framerate,
+                m_encoderWidth,
+                m_renderHeight,
+                m_bitrateInMBits * 1'000'000L
+            );
+            NV_ENC_RECONFIGURE_PARAMS reconfigureParams = { NV_ENC_RECONFIGURE_PARAMS_VER };
+            reconfigureParams.reInitEncodeParams = initializeParams;
+            encoder->Reconfigure(&reconfigureParams);
+        }
     }
 
-    std::vector<std::vector<uint8_t>> vPacket;
-
-    const NvEncInputFrame* encoderInputFrame = m_NvNecoder->GetNextInputFrame();
-
-    ID3D11Texture2D* pInputTexture
-        = reinterpret_cast<ID3D11Texture2D*>(encoderInputFrame->inputPtr);
-    m_pD3DRender->GetContext()->CopyResource(pInputTexture, pTexture);
-
-    NV_ENC_PIC_PARAMS picParams = {};
     if (insertIDR) {
         Debug("Inserting IDR frame.\n");
-        picParams.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
     }
-    m_NvNecoder->EncodeFrame(vPacket, &picParams);
+
+    UINT left = 0;
+    for (auto& encoder : m_encoders) {
+        ID3D11Texture2D* pInputTexture
+            = reinterpret_cast<ID3D11Texture2D*>(encoder->GetNextInputFrame()->inputPtr);
+        D3D11_BOX box = { left, 0, 0, left + m_encoderWidth, (UINT)m_renderHeight, 1 };
+        m_pD3DRender->GetContext()->CopySubresourceRegion(
+            pInputTexture, 0, 0, 0, 0, pTexture, 0, &box
+        );
+        left += m_encoderWidth;
+
+        NV_ENC_PIC_PARAMS picParams = {};
+        if (insertIDR) {
+            picParams.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
+        }
+        encoder->SubmitFrame(&picParams);
+    }
+
+    if (m_encoders.size() == 1) {
+        SendEncodedFrame(*m_encoders[0], targetTimestampNs, insertIDR, BOTH_VIEWS);
+    } else {
+        SendEncodedFrame(*m_encoders[0], targetTimestampNs, insertIDR, LEFT_VIEW);
+        SendEncodedFrame(*m_encoders[1], targetTimestampNs, insertIDR, RIGHT_VIEW);
+    }
+}
+
+void VideoEncoderNVENC::SendEncodedFrame(
+    NvEncoder& encoder, uint64_t targetTimestampNs, bool isIdr, FfiView view
+) {
+    std::vector<std::vector<uint8_t>> vPacket;
+    encoder.GetSubmittedFrame(vPacket);
 
     for (std::vector<uint8_t>& packet : vPacket) {
         uint8_t* buf = packet.data();
@@ -155,11 +185,12 @@ void VideoEncoderNVENC::Transmit(
             fpOut.write(reinterpret_cast<char*>(buf), len);
         }
 
-        ParseFrameNals(m_codec, buf, len, targetTimestampNs, insertIDR);
+        ParseFrameNals(m_codec, buf, len, targetTimestampNs, isIdr, view);
     }
 }
 
 void VideoEncoderNVENC::FillEncodeConfig(
+    NvEncoder& encoder,
     NV_ENC_INITIALIZE_PARAMS& initializeParams,
     int refreshRate,
     int renderWidth,
@@ -212,7 +243,7 @@ void VideoEncoderNVENC::FillEncodeConfig(
     NV_ENC_TUNING_INFO tuningPreset
         = static_cast<NV_ENC_TUNING_INFO>(Settings_Instance()->m_nvencTuningPreset);
 
-    m_NvNecoder->CreateDefaultEncoderParams(
+    encoder.CreateDefaultEncoderParams(
         &initializeParams, encoderGUID, qualityPreset, tuningPreset
     );
 
@@ -387,6 +418,8 @@ void VideoEncoderNVENC::FillEncodeConfig(
             = Settings_Instance()->m_nvencLowDelayKeyFrameScale;
     }
 
+    int encoderCount = (int)m_encoders.size();
+    bitrate_bps /= encoderCount;
     uint32_t maxFrameSize = static_cast<uint32_t>(bitrate_bps / refreshRate);
     Debug("VideoEncoderNVENC: maxFrameSize=%d bits\n", maxFrameSize);
     encodeConfig.rcParams.vbvBufferSize = maxFrameSize * 1.1;
@@ -404,15 +437,18 @@ void VideoEncoderNVENC::FillEncodeConfig(
             = (NV_ENC_PARAMS_RC_MODE)Settings_Instance()->m_nvencRateControlMode;
     }
     if (Settings_Instance()->m_nvencRcBufferSize != -1) {
-        encodeConfig.rcParams.vbvBufferSize = Settings_Instance()->m_nvencRcBufferSize;
+        encodeConfig.rcParams.vbvBufferSize
+            = Settings_Instance()->m_nvencRcBufferSize / encoderCount;
     }
     if (Settings_Instance()->m_nvencRcInitialDelay != -1) {
-        encodeConfig.rcParams.vbvInitialDelay = Settings_Instance()->m_nvencRcInitialDelay;
+        encodeConfig.rcParams.vbvInitialDelay
+            = Settings_Instance()->m_nvencRcInitialDelay / encoderCount;
     }
     if (Settings_Instance()->m_nvencRcMaxBitrate != -1) {
-        encodeConfig.rcParams.maxBitRate = Settings_Instance()->m_nvencRcMaxBitrate;
+        encodeConfig.rcParams.maxBitRate = Settings_Instance()->m_nvencRcMaxBitrate / encoderCount;
     }
     if (Settings_Instance()->m_nvencRcAverageBitrate != -1) {
-        encodeConfig.rcParams.averageBitRate = Settings_Instance()->m_nvencRcAverageBitrate;
+        encodeConfig.rcParams.averageBitRate
+            = Settings_Instance()->m_nvencRcAverageBitrate / encoderCount;
     }
 }

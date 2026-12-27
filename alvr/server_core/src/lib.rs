@@ -28,7 +28,7 @@ use alvr_events::{EventType, HapticsEvent};
 use alvr_filesystem as afs;
 use alvr_packets::{
     BatteryInfo, ButtonEntry, ClientConnectionsAction, DecoderInitializationConfig, Haptics,
-    VideoPacketHeader,
+    VideoPacketHeader, View,
 };
 use alvr_server_io::ServerSessionManager;
 use alvr_session::{CodecType, H264Profile, OpenvrProperty, Settings, SteamvrHmdInitConfig};
@@ -43,7 +43,7 @@ use std::{
     io::Write,
     sync::{
         Arc, LazyLock, OnceLock,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
         mpsc::{self, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
@@ -413,6 +413,7 @@ impl ServerCoreContext {
         global_view_params: [ViewParams; 2],
         foveation_center_shifts: Option<[[f32; 2]; 2]>,
         is_idr: bool,
+        single_view: Option<View>,
         nal_buffer: Vec<u8>,
     ) {
         dbg_server_core!("send_video_nal");
@@ -421,11 +422,15 @@ impl ServerCoreContext {
         static STREAM_CORRUPTED: AtomicBool = AtomicBool::new(true);
         static LAST_IDR_INSTANT: LazyLock<Mutex<Instant>> =
             LazyLock::new(|| Mutex::new(Instant::now()));
+        static LEFT_VIEW_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+        let is_right_view = single_view == Some(View::Right);
+        let starts_keyframe = is_idr && !is_right_view;
 
         if let Some(sender) = &*self.connection_context.video_channel_sender.lock() {
             let buffer_size = nal_buffer.len();
 
-            if is_idr {
+            if starts_keyframe {
                 STREAM_CORRUPTED.store(false, Ordering::SeqCst);
             }
 
@@ -443,7 +448,7 @@ impl ServerCoreContext {
                     .send(ServerCoreEvent::RequestIDR)
                     .ok();
 
-                if is_idr {
+                if starts_keyframe {
                     create_recording_file(
                         &self.connection_context,
                         SESSION_MANAGER.read().settings(),
@@ -459,11 +464,15 @@ impl ServerCoreContext {
                     .connection
                     .avoid_video_glitching
             {
-                if let Some(sender) = &*self.connection_context.video_mirror_sender.lock() {
+                if let Some(sender) = &*self.connection_context.video_mirror_sender.lock()
+                    && !is_right_view
+                {
                     sender.send(nal_buffer.clone()).ok();
                 }
 
-                if let Some(file) = &mut *self.connection_context.video_recording_file.lock() {
+                if let Some(file) = &mut *self.connection_context.video_recording_file.lock()
+                    && !is_right_view
+                {
                     file.write_all(&nal_buffer).ok();
                 }
 
@@ -473,6 +482,7 @@ impl ServerCoreContext {
                         global_view_params,
                         foveation_center_shifts,
                         is_idr,
+                        single_view,
                     },
                     payload: nal_buffer,
                 });
@@ -487,6 +497,12 @@ impl ServerCoreContext {
             } else {
                 warn!("Dropping video packet. Reason: Waiting for IDR frame");
             }
+
+            if single_view == Some(View::Left) {
+                LEFT_VIEW_SIZE.store(buffer_size, Ordering::Relaxed);
+                return;
+            }
+            let buffer_size = buffer_size + LEFT_VIEW_SIZE.swap(0, Ordering::Relaxed);
 
             if let Some(stats) = &mut *self.connection_context.statistics_manager.write() {
                 let encoder_latency = stats.report_frame_encoded(timestamp, buffer_size);

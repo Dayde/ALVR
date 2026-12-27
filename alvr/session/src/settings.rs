@@ -157,6 +157,11 @@ Temporal: Helps improve overall encoding quality, very small trade-off in speed.
     pub rc_average_bitrate: i64,
     #[schema(flag = "steamvr-restart")]
     pub enable_weighted_prediction: bool,
+    #[schema(strings(
+        help = "Reduces latency: the left view is sent and decoded while the right one is encoded. Only works with the Linux client. Recordings only show the left view."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub encode_views_separately: bool,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
@@ -1857,6 +1862,7 @@ pub fn session_settings_default() -> SettingsDefault {
                     rc_max_bitrate: -1,
                     rc_average_bitrate: -1,
                     enable_weighted_prediction: false,
+                    encode_views_separately: false,
                 },
                 quality_preset: EncoderQualityPresetDefault {
                     variant: EncoderQualityPresetDefaultVariant::Speed,

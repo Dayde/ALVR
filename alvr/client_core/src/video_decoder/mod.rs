@@ -4,6 +4,7 @@ mod android;
 mod linux;
 
 use alvr_common::anyhow::Result;
+use alvr_packets::View;
 use alvr_session::{CodecType, MediacodecProperty};
 use std::time::Duration;
 
@@ -34,10 +35,15 @@ pub struct VideoDecoderSink {
 impl VideoDecoderSink {
     // returns true if frame has been successfully enqueued
     #[allow(unused_variables)]
-    pub fn push_nal(&mut self, timestamp: Duration, nal: &[u8]) -> bool {
-        #[cfg(any(target_os = "android", all(target_os = "linux", feature = "vaapi")))]
+    pub fn push_nal(&mut self, timestamp: Duration, single_view: Option<View>, nal: &[u8]) -> bool {
+        #[cfg(target_os = "android")]
         {
             alvr_common::show_err(self.inner.push_frame_nal(timestamp, nal)).unwrap_or(false)
+        }
+        #[cfg(all(target_os = "linux", feature = "vaapi"))]
+        {
+            alvr_common::show_err(self.inner.push_frame_nal(timestamp, single_view, nal))
+                .unwrap_or(false)
         }
         #[cfg(not(any(target_os = "android", all(target_os = "linux", feature = "vaapi"))))]
         false

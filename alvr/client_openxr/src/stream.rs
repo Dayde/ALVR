@@ -323,7 +323,9 @@ impl StreamContext {
             self.decoder = Some((config, source));
 
             self.core_context.set_decoder_input_callback(Box::new(
-                move |timestamp, buffer| -> bool { sink.push_nal(timestamp, buffer) },
+                move |timestamp, single_view, buffer| -> bool {
+                    sink.push_nal(timestamp, single_view, buffer)
+                },
             ));
         }
     }

@@ -10,6 +10,7 @@ use alvr_graphics::{
     ChromaLocation, DRM_FORMAT_GR88, DRM_FORMAT_GR1616, DRM_FORMAT_R8, DRM_FORMAT_R16, DmabufFrame,
     DmabufImage, DmabufPlane, MAX_DMABUF_PLANES, YuvColorSpace, YuvFormat,
 };
+use alvr_packets::View;
 use alvr_session::CodecType;
 use ffmpeg_sys_next as ff;
 use std::{
@@ -53,8 +54,8 @@ unsafe extern "C" {
 const EXTRA_HARDWARE_FRAMES: c_int = 4;
 const MAX_QUEUED_FRAMES: usize = 2;
 // VAAPI shows frames decoded without their reference as black until the next IDR, so absorb a
-// stall of a third of a second at 90 fps rather than reject a packet
-const MAX_QUEUED_PACKETS: usize = 30;
+// stall of a third of a second at 90 fps, with one packet per view, rather than reject a packet
+const MAX_QUEUED_PACKETS: usize = 60;
 const MAX_CONSECUTIVE_PACKET_ERRORS: u32 = 90;
 const RUNNING_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 const VAAPI_DEVICE_ENV_VAR: &str = "ALVR_VAAPI_DEVICE";
@@ -140,6 +141,7 @@ struct DecodedFrame {
     dmabuf: DmabufFrame,
     _drm_frame: AvFrame,
     _surface: AvFrame,
+    _right_view: Option<Box<DecodedFrame>>,
 }
 
 impl DecodedFrame {
@@ -163,8 +165,18 @@ impl DecodedFrame {
                 dmabuf: dmabuf_from_descriptor(descriptor, &*surface.0)?,
                 _drm_frame: drm_frame,
                 _surface: surface,
+                _right_view: None,
             })
         }
+    }
+
+    fn wait_for_views(left: AvFrame, right: AvFrame) -> Result<Self> {
+        let mut frame = Self::wait_for(left)?;
+        let right_view = Self::wait_for(right)?;
+        frame.dmabuf.right_view_images = Some(right_view.dmabuf.images);
+        frame._right_view = Some(Box::new(right_view));
+
+        Ok(frame)
     }
 }
 
@@ -173,10 +185,23 @@ enum PacketStatus {
     Rejected,
 }
 
+struct ViewPairing<T> {
+    left: Option<(Duration, T)>,
+}
+
+impl<T> ViewPairing<T> {
+    fn complete(&mut self, timestamp: Duration, right: T) -> Option<(T, T)> {
+        let (left_timestamp, left) = self.left.take()?;
+
+        (left_timestamp == timestamp).then_some((left, right))
+    }
+}
+
 struct Decoder {
     codec_context: *mut ff::AVCodecContext,
     packet: *mut ff::AVPacket,
     hardware_format_rejected: Box<AtomicBool>,
+    consecutive_packet_errors: u32,
 }
 
 impl Decoder {
@@ -202,6 +227,7 @@ impl Decoder {
                 codec_context: ff::avcodec_alloc_context3(codec),
                 packet: ff::av_packet_alloc(),
                 hardware_format_rejected: Box::new(AtomicBool::new(false)),
+                consecutive_packet_errors: 0,
             };
             let codec_context = decoder.codec_context;
             if codec_context.is_null() {
@@ -605,6 +631,7 @@ fn dmabuf_from_descriptor(
         height: frame.height as u32,
         format,
         images,
+        right_view_images: None,
         color_space,
         full_range: frame.color_range == ff::AVColorRange::AVCOL_RANGE_JPEG,
         chroma_location,
@@ -618,20 +645,28 @@ struct FrameQueue {
 }
 
 pub struct VideoDecoderSink {
-    nal_sender: mpsc::SyncSender<(Duration, Vec<u8>)>,
+    nal_sender: mpsc::SyncSender<(Duration, Option<View>, Vec<u8>)>,
     running: Arc<RelaxedAtomic>,
     idr_needed: Arc<AtomicBool>,
 }
 
 impl VideoDecoderSink {
-    pub fn push_frame_nal(&mut self, timestamp: Duration, nal: &[u8]) -> Result<bool> {
+    pub fn push_frame_nal(
+        &mut self,
+        timestamp: Duration,
+        single_view: Option<View>,
+        nal: &[u8],
+    ) -> Result<bool> {
         if !self.running.value() {
             return Ok(false);
         }
 
         let idr_needed = self.idr_needed.swap(false, Ordering::Relaxed);
 
-        match self.nal_sender.try_send((timestamp, nal.to_vec())) {
+        match self
+            .nal_sender
+            .try_send((timestamp, single_view, nal.to_vec()))
+        {
             Ok(()) => Ok(!idr_needed),
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => Ok(false),
         }
@@ -675,28 +710,53 @@ impl Drop for VideoDecoderSource {
 }
 
 fn decoder_loop(
-    mut decoder: Decoder,
-    nal_receiver: mpsc::Receiver<(Duration, Vec<u8>)>,
+    config: &VideoDecoderConfig,
+    nal_receiver: mpsc::Receiver<(Duration, Option<View>, Vec<u8>)>,
     frame_queue: &FrameQueue,
     running: &RelaxedAtomic,
     idr_needed: &AtomicBool,
     report_frame_decoded: impl Fn(Result<Duration>),
 ) {
-    let mut consecutive_packet_errors = 0;
+    let mut left_decoder = match Decoder::new(config) {
+        Ok(decoder) => decoder,
+        Err(e) => {
+            report_frame_decoded(Err(e));
+            return;
+        }
+    };
+    let mut maybe_right_decoder = None;
+    let mut pairing = ViewPairing { left: None };
+
     while running.value() {
-        let (timestamp, nal) = match nal_receiver.recv_timeout(RUNNING_CHECK_INTERVAL) {
+        let (timestamp, single_view, nal) = match nal_receiver.recv_timeout(RUNNING_CHECK_INTERVAL)
+        {
             Ok(packet) => packet,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
         };
 
+        let decoder = if single_view != Some(View::Right) {
+            &mut left_decoder
+        } else if let Some(decoder) = &mut maybe_right_decoder {
+            decoder
+        } else {
+            match Decoder::new(config) {
+                Ok(decoder) => maybe_right_decoder.insert(decoder),
+                Err(e) => {
+                    report_frame_decoded(Err(e));
+                    return;
+                }
+            }
+        };
+
         match decoder.send_nal(timestamp, &nal) {
-            Ok(PacketStatus::Accepted) => consecutive_packet_errors = 0,
+            Ok(PacketStatus::Accepted) => decoder.consecutive_packet_errors = 0,
             Ok(PacketStatus::Rejected) => {
-                consecutive_packet_errors += 1;
-                if consecutive_packet_errors >= MAX_CONSECUTIVE_PACKET_ERRORS {
+                decoder.consecutive_packet_errors += 1;
+                if decoder.consecutive_packet_errors >= MAX_CONSECUTIVE_PACKET_ERRORS {
                     report_frame_decoded(Err(anyhow!(
-                        "VAAPI decoder rejected {consecutive_packet_errors} packets in a row"
+                        "VAAPI decoder rejected {} packets in a row",
+                        decoder.consecutive_packet_errors
                     )));
                     return;
                 }
@@ -711,7 +771,17 @@ fn decoder_loop(
 
         loop {
             let maybe_frame = match decoder.receive_surface() {
-                Ok(Some(surface)) => DecodedFrame::wait_for(surface),
+                Ok(Some(surface)) => match single_view {
+                    None => DecodedFrame::wait_for(surface),
+                    Some(View::Left) => {
+                        pairing.left = Some((surface.timestamp(), surface));
+                        continue;
+                    }
+                    Some(View::Right) => match pairing.complete(surface.timestamp(), surface) {
+                        Some((left, right)) => DecodedFrame::wait_for_views(left, right),
+                        None => continue,
+                    },
+                },
                 Ok(None) => break,
                 Err(e) => Err(e),
             };
@@ -777,16 +847,15 @@ pub fn video_decoder_split(
         let frame_queue = Arc::clone(&frame_queue);
         let running = Arc::clone(&running);
         let idr_needed = Arc::clone(&idr_needed);
-        move || match Decoder::new(&config) {
-            Ok(decoder) => decoder_loop(
-                decoder,
+        move || {
+            decoder_loop(
+                &config,
                 nal_receiver,
                 &frame_queue,
                 &running,
                 &idr_needed,
                 report_frame_decoded,
-            ),
-            Err(e) => report_frame_decoded(Err(e)),
+            )
         }
     })?;
 
@@ -859,6 +928,29 @@ mod tests {
         frame.chroma_location = ff::AVChromaLocation::AVCHROMA_LOC_LEFT;
 
         frame
+    }
+
+    #[test]
+    fn views_of_the_same_frame_are_paired_once() {
+        let timestamp = Duration::from_millis(1);
+        let mut pairing = ViewPairing {
+            left: Some((timestamp, "left")),
+        };
+
+        assert_eq!(
+            pairing.complete(timestamp, "right"),
+            Some(("left", "right"))
+        );
+        assert_eq!(pairing.complete(timestamp, "right"), None);
+    }
+
+    #[test]
+    fn views_of_different_frames_are_not_paired() {
+        let mut pairing = ViewPairing {
+            left: Some((Duration::from_millis(1), "left")),
+        };
+
+        assert_eq!(pairing.complete(Duration::from_millis(2), "right"), None);
     }
 
     #[test]
