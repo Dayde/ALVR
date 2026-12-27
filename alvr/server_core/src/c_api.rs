@@ -534,6 +534,7 @@ pub unsafe extern "C" fn alvr_send_video_nal(
             // # Safety: the caller provides either null or a valid 2x2 centers array.
             unsafe { foveation_center_shifts.as_ref() }.copied(),
             is_idr,
+            None,
             buffer.to_vec(),
         );
     }

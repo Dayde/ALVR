@@ -691,6 +691,8 @@ mod tests {
                 chroma.push((148 - y * 40 / (VIEW_SIZE / 2)) as u8);
             }
         }
+        // Some drivers want whole rows in the file, also for the right half
+        chroma.extend([0; VIEW_SIZE as usize]);
         let (_file, mut frame) = shared_memory_frame(&luma, &chroma);
 
         let renderer = StreamRenderer::new(
@@ -753,6 +755,30 @@ mod tests {
                     max_difference <= 3,
                     "view {view} image {image}: {max_difference}"
                 );
+            }
+        }
+
+        let swapped_views = [1, 0].map(|view| [read(view, 0), read(view, 1)]);
+        frame.width = VIEW_SIZE as u32;
+        frame.right_view_images = Some(frame.images);
+        for image in &mut frame.images {
+            image.planes[0].offset += VIEW_SIZE as u32;
+        }
+        let frame_ptr = ptr::from_mut(&mut frame).cast();
+        renderer.render(frame_ptr, views(0), Some(&opaque_through_stream_pass), None);
+        renderer.render(frame_ptr, views(1), None, None);
+        for (view, expected_images) in swapped_views.into_iter().enumerate() {
+            for (image, expected) in expected_images.into_iter().enumerate() {
+                let separate = read(view, image);
+                for (index, (a, b)) in separate.chunks(4).zip(expected.chunks(4)).enumerate() {
+                    // Side by side, the chroma of the right view bleeds into this column. One rounding
+                    // step of the chroma is two steps of blue.
+                    let is_seam = view == 1 && index as i32 % VIEW_SIZE == VIEW_SIZE - 1;
+                    assert!(
+                        is_seam || a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 2),
+                        "view {view} pixel {index}: {a:?} != {b:?}"
+                    );
+                }
             }
         }
     }

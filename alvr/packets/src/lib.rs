@@ -240,6 +240,12 @@ pub struct TrackingData {
     pub body: Option<BodySkeleton>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
+pub enum View {
+    Left,
+    Right,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct VideoPacketHeader {
     pub timestamp: Duration,
@@ -247,6 +253,7 @@ pub struct VideoPacketHeader {
     /// Centers used to encode this frame, already aligned. Normally absent when FFR is disabled.
     pub foveation_center_shifts: Option<[[f32; 2]; 2]>,
     pub is_idr: bool,
+    pub single_view: Option<View>,
 }
 
 #[derive(Serialize, Deserialize)]

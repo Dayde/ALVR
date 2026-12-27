@@ -67,8 +67,10 @@ fn create_program(
 // Textures and uniforms used to sample the luma and chroma planes of the decoded frame
 #[cfg(target_os = "linux")]
 struct YuvInput {
-    plane_textures: [gl::Texture; 2],
+    plane_textures: [[gl::Texture; 2]; 2],
+    separate_views: Cell<bool>,
     view_idx_uloc: gl::UniformLocation,
+    separate_views_uloc: gl::UniformLocation,
     yuv_matrix_uloc: gl::UniformLocation,
     yuv_offset_uloc: gl::UniformLocation,
     chroma_offset_uloc: gl::UniformLocation,
@@ -80,20 +82,22 @@ impl YuvInput {
     fn new(gl: &gl::Context, program: gl::Program) -> Self {
         unsafe {
             // Storage comes from the decoder's dma-bufs on each frame
-            let plane_textures = [(); 2].map(|_| {
-                let texture = ck!(gl.create_texture().unwrap());
-                ck!(gl.bind_texture(gl::TEXTURE_2D, Some(texture)));
-                for (parameter, value) in [
-                    (gl::TEXTURE_MIN_FILTER, gl::LINEAR),
-                    (gl::TEXTURE_MAG_FILTER, gl::LINEAR),
-                    (gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE),
-                    (gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE),
-                ] {
-                    ck!(gl.tex_parameter_i32(gl::TEXTURE_2D, parameter, value as i32));
-                }
-                ck!(gl.bind_texture(gl::TEXTURE_2D, None));
+            let plane_textures = [[(); 2]; 2].map(|view| {
+                view.map(|_| {
+                    let texture = ck!(gl.create_texture().unwrap());
+                    ck!(gl.bind_texture(gl::TEXTURE_2D, Some(texture)));
+                    for (parameter, value) in [
+                        (gl::TEXTURE_MIN_FILTER, gl::LINEAR),
+                        (gl::TEXTURE_MAG_FILTER, gl::LINEAR),
+                        (gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE),
+                        (gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE),
+                    ] {
+                        ck!(gl.tex_parameter_i32(gl::TEXTURE_2D, parameter, value as i32));
+                    }
+                    ck!(gl.bind_texture(gl::TEXTURE_2D, None));
 
-                texture
+                    texture
+                })
             });
 
             ck!(gl.use_program(Some(program)));
@@ -105,7 +109,10 @@ impl YuvInput {
 
             Self {
                 plane_textures,
+                separate_views: Cell::new(false),
                 view_idx_uloc: ck!(gl.get_uniform_location(program, "view_idx")).unwrap(),
+                separate_views_uloc: ck!(gl.get_uniform_location(program, "separate_views"))
+                    .unwrap(),
                 yuv_matrix_uloc: ck!(gl.get_uniform_location(program, "yuv_matrix")).unwrap(),
                 yuv_offset_uloc: ck!(gl.get_uniform_location(program, "yuv_offset")).unwrap(),
                 chroma_offset_uloc: ck!(gl.get_uniform_location(program, "chroma_offset")).unwrap(),
@@ -128,8 +135,12 @@ impl YuvInput {
         let chroma_offset =
             crate::chroma_sample_offset(frame.chroma_location, frame.width, frame.height);
 
+        let separate_views = frame.right_view_images.is_some();
+        self.separate_views.set(separate_views);
+
         unsafe {
             ck!(gl.use_program(Some(program)));
+            ck!(gl.uniform_1_i32(Some(&self.separate_views_uloc), separate_views.into()));
             ck!(gl.uniform_matrix_3_f32_slice(Some(&self.yuv_matrix_uloc), false, &matrix));
             ck!(gl.uniform_3_f32_slice(Some(&self.yuv_offset_uloc), &offset));
             ck!(gl.uniform_2_f32_slice(Some(&self.chroma_offset_uloc), &chroma_offset));
@@ -137,8 +148,14 @@ impl YuvInput {
     }
 
     fn bind_view(&self, gl: &gl::Context, view_idx: usize) {
+        let picture_idx = if self.separate_views.get() {
+            view_idx
+        } else {
+            0
+        };
+
         unsafe {
-            for (unit, texture) in self.plane_textures.into_iter().enumerate() {
+            for (unit, texture) in self.plane_textures[picture_idx].into_iter().enumerate() {
                 ck!(gl.active_texture(gl::TEXTURE0 + unit as u32));
                 ck!(gl.bind_texture(gl::TEXTURE_2D, Some(texture)));
                 ck!(gl.bind_sampler(unit as u32, None));
@@ -285,7 +302,7 @@ impl Drop for DirectRenderer {
 
         unsafe {
             ck!(gl.delete_program(self.program));
-            for texture in self.yuv_input.plane_textures {
+            for texture in self.yuv_input.plane_textures.into_iter().flatten() {
                 ck!(gl.delete_texture(texture));
             }
             for framebuffer in self.framebuffers.iter().flatten() {
@@ -457,7 +474,7 @@ impl Drop for StagingRenderer {
             #[cfg(not(target_os = "linux"))]
             ck!(gl.delete_texture(self.surface_texture));
             #[cfg(target_os = "linux")]
-            for texture in self.yuv_input.plane_textures {
+            for texture in self.yuv_input.plane_textures.into_iter().flatten() {
                 ck!(gl.delete_texture(texture));
             }
             for framebuffer in &self.framebuffers {
@@ -510,6 +527,7 @@ pub(crate) mod tests {
             height: VIEW_SIZE as u32,
             format: YuvFormat::Nv12,
             images,
+            right_view_images: None,
             color_space: YuvColorSpace::Bt709,
             full_range: false,
             chroma_location: ChromaLocation::Left,
@@ -593,7 +611,7 @@ pub(crate) mod tests {
                 gl.active_texture(gl::TEXTURE0 + unit);
                 gl.bind_texture(
                     gl::TEXTURE_2D,
-                    Some(renderer.yuv_input.plane_textures[unit as usize]),
+                    Some(renderer.yuv_input.plane_textures[0][unit as usize]),
                 );
                 gl.pixel_store_i32(gl::UNPACK_ALIGNMENT, 1);
                 gl.tex_image_2d(

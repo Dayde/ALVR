@@ -127,6 +127,12 @@ public:
     virtual void EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket, NV_ENC_PIC_PARAMS *pPicParams = nullptr);
 
     /**
+    *  @brief  The two halves of EncodeFrame(), so that several sessions can encode at once.
+    */
+    void SubmitFrame(NV_ENC_PIC_PARAMS *pPicParams = nullptr);
+    void GetSubmittedFrame(std::vector<std::vector<uint8_t>> &vPacket);
+
+    /**
     *  @brief  This function to flush the encoder queue.
     *  The encoder might be queuing frames for B picture encoding or lookahead;
     *  the application must call EndEncode() to get all the queued encoded frames

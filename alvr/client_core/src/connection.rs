@@ -16,7 +16,7 @@ use alvr_common::{
 use alvr_packets::{
     AUDIO, ClientConnectionResult, ClientControlPacket, ClientStatistics, ConnectionAcceptedInfo,
     HAPTICS, Haptics, STATISTICS, ServerControlPacket, StreamConfigPacket, TRACKING, TrackingData,
-    VIDEO, VideoPacketHeader, VideoStreamingCapabilities, VideoStreamingCapabilitiesExt,
+    VIDEO, VideoPacketHeader, VideoStreamingCapabilities, VideoStreamingCapabilitiesExt, View,
 };
 use alvr_session::{SocketProtocol, settings_schema::Switch};
 use alvr_sockets::{
@@ -54,7 +54,7 @@ const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
 const VIDEO_FRAME_METADATA_HISTORY_SIZE: usize = 128;
 
-pub type DecoderCallback = dyn FnMut(Duration, &[u8]) -> bool + Send;
+pub type DecoderCallback = dyn FnMut(Duration, Option<View>, &[u8]) -> bool + Send;
 
 #[derive(Default)]
 pub struct ConnectionContext {
@@ -302,7 +302,9 @@ fn connection_pipeline(
                     stats.report_video_packet_received(header.timestamp);
                 }
 
-                if header.is_idr {
+                let is_right_view = header.single_view == Some(View::Right);
+                let starts_keyframe = header.is_idr && !is_right_view;
+                if starts_keyframe {
                     stream_corrupted = false;
                 } else if data.had_packet_loss() {
                     stream_corrupted = true;
@@ -314,7 +316,7 @@ fn connection_pipeline(
 
                 if !stream_corrupted || !settings.connection.avoid_video_glitching {
                     // Metadata must be available before the decoder can return this frame.
-                    {
+                    if !is_right_view {
                         let queue_mut = &mut *ctx.video_frame_metadata_queue.lock();
                         queue_mut.push_back((
                             header.timestamp,
@@ -333,7 +335,9 @@ fn connection_pipeline(
                         .decoder_callback
                         .lock()
                         .as_mut()
-                        .is_some_and(|callback| callback(header.timestamp, nal));
+                        .is_some_and(|callback| {
+                            callback(header.timestamp, header.single_view, nal)
+                        });
 
                     if !submitted {
                         stream_corrupted = true;

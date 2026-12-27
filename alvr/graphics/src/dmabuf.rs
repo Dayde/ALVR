@@ -150,6 +150,7 @@ pub struct DmabufFrame {
     pub format: YuvFormat,
     /// Luma and chroma images
     pub images: [DmabufImage; 2],
+    pub right_view_images: Option<[DmabufImage; 2]>,
     pub color_space: YuvColorSpace,
     pub full_range: bool,
     pub chroma_location: ChromaLocation,
@@ -257,15 +258,15 @@ impl GraphicsContext {
     unsafe fn create_dmabuf_image(
         &self,
         frame: &DmabufFrame,
-        image_index: usize,
+        image: &DmabufImage,
+        is_luma: bool,
     ) -> Result<egl::EGLImage> {
-        let image = &frame.images[image_index];
         let Some(planes) = image.planes.get(..image.plane_count) else {
             bail!("Invalid dma-buf plane count {}", image.plane_count);
         };
 
         // Chroma is subsampled 2x2 in all supported formats
-        let (width, height) = if image_index == 0 {
+        let (width, height) = if is_luma {
             (frame.width, frame.height)
         } else {
             (frame.width.div_ceil(2), frame.height.div_ceil(2))
@@ -327,7 +328,7 @@ impl GraphicsContext {
         if egl_image.is_null() {
             bail!(
                 "Cannot import the {} of the decoded frame ({:?}, {} planes, modifier {:#x})",
-                if image_index == 0 { "luma" } else { "chroma" },
+                if is_luma { "luma" } else { "chroma" },
                 frame.format,
                 image.plane_count,
                 image.planes[0].modifier,
@@ -337,9 +338,9 @@ impl GraphicsContext {
         Ok(egl_image)
     }
 
-    /// Attaches the luma and the chroma of `frame` to `textures` (GL_TEXTURE_2D) for the duration of
-    /// `render_cb`. If the frame cannot be imported, `render_cb` is not called and an error is
-    /// returned.
+    /// Attaches the luma and the chroma of each picture of `frame` to `textures` (GL_TEXTURE_2D) for
+    /// the duration of `render_cb`. If the frame cannot be imported, `render_cb` is not called and an
+    /// error is returned.
     ///
     /// # Safety
     /// `frame` must point to a valid DmabufFrame whose file descriptors are open.
@@ -347,7 +348,7 @@ impl GraphicsContext {
     pub unsafe fn render_dmabuf_using_textures(
         &self,
         frame: *const DmabufFrame,
-        textures: [gl::Texture; 2],
+        textures: [[gl::Texture; 2]; 2],
         render_cb: impl FnOnce(&DmabufFrame),
     ) -> Result<()> {
         let Some(frame) = (unsafe { frame.as_ref() }) else {
@@ -361,11 +362,16 @@ impl GraphicsContext {
             }
         }
 
-        let mut egl_images = Vec::with_capacity(textures.len());
+        let images = frame
+            .images
+            .iter()
+            .chain(frame.right_view_images.iter().flatten());
+        let mut egl_images = Vec::with_capacity(4);
         unsafe { self.gl_context.active_texture(gl::TEXTURE0) };
         let mut result = Ok(());
-        for (image_index, texture) in textures.into_iter().enumerate() {
-            let egl_image = match unsafe { self.create_dmabuf_image(frame, image_index) } {
+        for (index, (image, texture)) in images.zip(textures.into_iter().flatten()).enumerate() {
+            let is_luma = index % 2 == 0;
+            let egl_image = match unsafe { self.create_dmabuf_image(frame, image, is_luma) } {
                 Ok(egl_image) => egl_image,
                 Err(e) => {
                     result = Err(e);

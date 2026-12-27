@@ -24,7 +24,7 @@ use alvr_common::{
     warn,
 };
 use alvr_filesystem as afs;
-use alvr_packets::{ButtonValue, Haptics};
+use alvr_packets::{ButtonValue, Haptics, View};
 use alvr_server_core::{
     HandType, ServerCoreContext, ServerCoreEvent, ServerNegotiatedStreamingConfig,
 };
@@ -215,6 +215,7 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         m_nvencRcMaxBitrate: nvenc.rc_max_bitrate,
         m_nvencRcAverageBitrate: nvenc.rc_average_bitrate,
         m_nvencEnableWeightedPrediction: nvenc.enable_weighted_prediction,
+        m_nvencEncodeViewsSeparately: nvenc.encode_views_separately,
         m_minimumIdrIntervalMs: settings.connection.minimum_idr_interval_ms,
         m_enableViveTrackerProxy: settings.headset.enable_vive_tracker_proxy,
         m_trackingRefOnly: settings.headset.tracking_ref_only,
@@ -629,10 +630,23 @@ extern "C" fn report_encoder_foveation_centers(
 }
 
 #[unsafe(export_name = "VideoSend")]
-extern "C" fn send_video(timestamp_ns: u64, buffer_ptr: *mut u8, len: i32, is_idr: bool) {
+extern "C" fn send_video(
+    timestamp_ns: u64,
+    buffer_ptr: *mut u8,
+    len: i32,
+    is_idr: bool,
+    view: FfiView,
+) {
     if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
         let timestamp = Duration::from_nanos(timestamp_ns);
         let buffer = unsafe { std::slice::from_raw_parts(buffer_ptr, len as usize) };
+        let single_view = if view == FfiView_LEFT_VIEW {
+            Some(View::Left)
+        } else if view == FfiView_RIGHT_VIEW {
+            Some(View::Right)
+        } else {
+            None
+        };
 
         let Some(head_pose) = HEAD_POSE_QUEUE
             .lock()
@@ -681,6 +695,7 @@ extern "C" fn send_video(timestamp_ns: u64, buffer_ptr: *mut u8, len: i32, is_id
             global_view_params,
             foveation_center_shifts,
             is_idr,
+            single_view,
             buffer.to_vec(),
         );
     }

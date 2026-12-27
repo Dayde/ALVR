@@ -2,8 +2,10 @@
 
 #include "NvEncoderD3D11.h"
 #include "VideoEncoder.h"
+#include "alvr_server/bindings.h"
 #include "shared/d3drender.h"
 #include <memory>
+#include <vector>
 
 enum AdaptiveQuantizationMode { SpatialAQ = 1, TemporalAQ = 2 };
 
@@ -24,7 +26,11 @@ public:
     );
 
 private:
+    void SendEncodedFrame(
+        NvEncoder& encoder, uint64_t targetTimestampNs, bool isIdr, FfiView view
+    );
     void FillEncodeConfig(
+        NvEncoder& encoder,
         NV_ENC_INITIALIZE_PARAMS& initializeParams,
         int refreshRate,
         int renderWidth,
@@ -33,13 +39,13 @@ private:
     );
 
     std::ofstream fpOut;
-    std::shared_ptr<NvEncoder> m_NvNecoder;
+    std::vector<std::shared_ptr<NvEncoder>> m_encoders;
 
     std::shared_ptr<CD3DRender> m_pD3DRender;
 
     int m_codec;
     int m_refreshRate;
-    int m_renderWidth;
+    int m_encoderWidth;
     int m_renderHeight;
     int m_bitrateInMBits;
 };
